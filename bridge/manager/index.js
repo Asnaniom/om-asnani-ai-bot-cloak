@@ -25,6 +25,10 @@ const { spawn } = require('child_process');
 const express = require('express');
 const { URL: NodeURL } = require('url');
 const { verifyWebhookSignature, buildUrlValidationResponse } = require('../node-bridge/rtms');
+const { SlackLifecycleReporter, buildMeetingReport, readEvents } = require('./reporting');
+const { createZoomReports } = require('./zoom-reports');
+const { createPastEvents } = require('./past-events');
+const {current: currentBrowserPreflight} = require('../../scripts/browser-preflight.cjs');
 
 const REPO_ROOT = path.resolve(__dirname, '../..');
 const {configure, readiness} = require('../../runtime-config.cjs');
@@ -50,8 +54,19 @@ const PORT_RANGE_END = parseInt(process.env.BRIDGE_PORT_RANGE_END || '8800');
 const children = new Map();
 const portsInUse = new Set();
 
+function pidAlive(pid) {
+  if (!pid) return false;
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+function releaseStoppedPair(meetingId, ent) {
+  if (ent.bridgeAlive || ent.pythonAlive) return;
+  if (children.get(meetingId) === ent) children.delete(meetingId);
+  portsInUse.delete(ent.port);
+}
+
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: '8mb', verify: (req, _res, buf) => { req.rawBody = Buffer.from(buf); } }));
 
 function isLocalhostOrigin(origin) {
   if (!origin) return false;
@@ -203,10 +218,15 @@ function listMeetings() {
     const dir = path.join(MEETINGS_DIR, id);
     const s = readJsonSafe(path.join(dir, 'state.json'));
     if (!s) continue;
+    const admission=readJsonSafe(path.join(dir,'admission.json'));
+    if(!s.admitted_at&&admission?.outcome==='admitted'&&admission.classification==='joined'){
+      const at=Date.parse(admission.at);if(Number.isFinite(at))s.admitted_at=at;
+    }
     s.stats = computeStats(id);
     s.csat_config = readJsonSafe(path.join(dir, 'csat_config.json'));
     s.csat_results = readJsonSafe(path.join(dir, 'csat_results.json'));
     s.csat_state = readJsonSafe(path.join(dir, 'csat_state.json'));
+    if (s.status === 'ended') s.report_meta = readJsonSafe(path.join(dir, 'report_meta.json'));
     out.push(s);
   }
   out.sort((a, b) => {
@@ -382,7 +402,7 @@ function spawnPair(meeting_id, tk, profileEnv = {}) {
     if (ent && ent.bridgePid === bridgeChild.pid) {
       ent.bridgeAlive = false;
       if (ent.pythonAlive) { try { process.kill(ent.pythonPid, 'SIGTERM'); } catch {} }
-      else portsInUse.delete(port);
+      releaseStoppedPair(meeting_id, ent);
     }
   });
 
@@ -408,7 +428,7 @@ function spawnPair(meeting_id, tk, profileEnv = {}) {
     const ent = children.get(meeting_id);
     if (ent && ent.pythonPid === pythonChild.pid) {
       ent.pythonAlive = false;
-      if (!ent.bridgeAlive) portsInUse.delete(port);
+      releaseStoppedPair(meeting_id, ent);
     }
   });
 
@@ -429,14 +449,26 @@ function spawnPair(meeting_id, tk, profileEnv = {}) {
   return { port, bridgePid: bridgeChild.pid, pythonPid: pythonChild.pid };
 }
 
-function stopPair(meeting_id) {
+async function stopPair(meeting_id) {
   const ent = children.get(meeting_id);
   if (!ent) return false;
+  if (ent.stopping) return true;
+  ent.stopping = true;
   try { process.kill(ent.pythonPid, 'SIGTERM'); } catch {}
-  // Give Python a moment to call /leave cleanly
-  setTimeout(() => {
-    try { process.kill(ent.bridgePid, 'SIGTERM'); } catch {}
-  }, 2000);
+  // Give Python a brief chance to call /leave, then stop the bridge and wait
+  // until the port is actually free. Previously the endpoint returned before
+  // this happened, so an immediate re-add was rejected as already running.
+  await sleep(500);
+  try { process.kill(ent.bridgePid, 'SIGTERM'); } catch {}
+  const deadline = Date.now() + 6000;
+  while (Date.now() < deadline && (pidAlive(ent.pythonPid) || pidAlive(ent.bridgePid))) {
+    await sleep(100);
+  }
+  if (pidAlive(ent.pythonPid)) { try { process.kill(ent.pythonPid, 'SIGKILL'); } catch {} }
+  if (pidAlive(ent.bridgePid)) { try { process.kill(ent.bridgePid, 'SIGKILL'); } catch {} }
+  ent.pythonAlive = false;
+  ent.bridgeAlive = false;
+  releaseStoppedPair(meeting_id, ent);
   return true;
 }
 
@@ -534,15 +566,26 @@ app.post('/zoom-webhook', (req, res) => {
     return res.json({ ok: true });
   }
 
-  // RTMS events: forward to the bridge running that meeting (if any).
-  // Manager doesn't open WebSockets itself; bridges do. Best-effort.
-  if (event === 'meeting.rtms_started' || event === 'meeting.rtms_stopped') {
-    const ent = obj.meeting_uuid && [...children.values()].find(c => c.meeting_id);
-    // Forward by meeting_id if we know the mapping. For now just log;
-    // bridges still have their own webhook endpoint at /zoom-webhook
-    // and the Zoom Marketplace can point at either. (We'll only end up
-    // here if user has pointed Zoom at the manager URL.)
-    console.log('[manager-webhook] RTMS event', event, '— forwarding not yet implemented');
+  // RTMS events arrive at the one public manager endpoint, then route to the
+  // bridge that owns that meeting. Zoom puts RTMS fields directly under
+  // payload (not payload.object), for both meetings and webinars.
+  if (/^(meeting|webinar)\.rtms_(started|stopped)$/.test(event || '')) {
+    const rtms = payload.object && Object.keys(payload.object).length ? payload.object : payload;
+    const meetingId = String(rtms.meeting_id || rtms.id || '');
+    const ent = meetingId ? children.get(meetingId) : null;
+    if (!ent || !ent.bridgeAlive) {
+      console.log('[manager-webhook] RTMS event has no live bridge', event, meetingId || '(no meeting_id)');
+      return res.status(202).json({ ok: true, forwarded: false, reason: 'no live bridge' });
+    }
+    const target = `http://127.0.0.1:${ent.port}/zoom-webhook`;
+    const headers = { 'Content-Type': 'application/json' };
+    if (req.get('x-zm-signature')) headers['x-zm-signature'] = req.get('x-zm-signature');
+    if (req.get('x-zm-request-timestamp')) headers['x-zm-request-timestamp'] = req.get('x-zm-request-timestamp');
+    const body = req.rawBody ? Buffer.from(req.rawBody) : Buffer.from(JSON.stringify(req.body));
+    fetch(target, { method: 'POST', headers, body })
+      .then(async r => console.log('[manager-webhook] forwarded', event, meetingId, '→', r.status, (await r.text()).slice(0, 160)))
+      .catch(e => console.error('[manager-webhook] RTMS forward failed:', e.message));
+    return res.status(202).json({ ok: true, forwarded: true, meeting_id: meetingId });
   }
 
   // Catch-all ack
@@ -562,6 +605,8 @@ app.post('/zoom-webhook', (req, res) => {
 const UPCOMING_FILE = path.join(DATA_DIR, 'upcoming.json');
 const UPCOMING_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000;   // 6 hours
 const UPCOMING_PER_USER_DELAY_MS = 500;                    // 0.5s between fetches — well under Zoom's 30/sec light-read budget
+const UPCOMING_REQUEST_TIMEOUT_MS = 10000;
+const UPCOMING_REFRESH_DEADLINE_MS = 4 * 60 * 1000;
 let upcomingState = {
   fetched_at: null,
   next_fetch_at: null,
@@ -595,7 +640,9 @@ async function fetchUpcomingMeetings() {
   }
   upcomingState.fetching = true;
   const startTs = Date.now();
+  const deadline = startTs + UPCOMING_REFRESH_DEADLINE_MS;
   const errors = [];
+  const zoomFetch = (url, options = {}) => fetch(url, {...options, signal: AbortSignal.timeout(UPCOMING_REQUEST_TIMEOUT_MS)});
 
   try {
     const token = await getS2SAccessToken();
@@ -610,7 +657,7 @@ async function fetchUpcomingMeetings() {
     // Step 1: list users (single API call, no throttle needed)
     let users = [];
     try {
-      const r = await fetch('https://api.zoom.us/v2/users?page_size=300&status=active', {
+      const r = await zoomFetch('https://api.zoom.us/v2/users?page_size=300&status=active', {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (!r.ok) {
@@ -642,16 +689,27 @@ async function fetchUpcomingMeetings() {
     // Step 2: for each user, fetch settings (capacity) + webinars + meetings.
     // For each webinar, also fetch registrant count. All throttled.
     const events = [];
-    for (const u of users) {
+    let completedUsers = 0;
+    upcomingState.progress = {processed:0,total:users.length,current:null};
+    saveUpcomingToDisk();
+    for (const [userIndex, u] of users.entries()) {
       const email = u.email;
       if (!email) continue;
+      if (Date.now() >= deadline) {
+        errors.push(`availability refresh reached its ${UPCOMING_REFRESH_DEADLINE_MS/60000}-minute safety limit`);
+        for (const pending of users.slice(userIndex)) pending._availability={account_type:pending.type??null,meeting_capacity:null,webinar_capacity:null,schedule_coverage:{complete:false,reasons:['Zoom schedule was not reached before the refresh safety limit']}};
+        break;
+      }
+      upcomingState.progress={processed:userIndex,total:users.length,current:email};
+      saveUpcomingToDisk();
       const hostName = `${u.first_name || ''} ${u.last_name || ''}`.trim() || email;
+      const scheduleReasons = [];
 
       // 2a. User settings — to get webinar_capacity (the host's plan cap)
       let webinarCapacity = null;
       let meetingCapacity = null;
       try {
-        const r = await fetch(
+        const r = await zoomFetch(
           `https://api.zoom.us/v2/users/${encodeURIComponent(email)}/settings`,
           { headers: { Authorization: `Bearer ${token}` } }
         );
@@ -659,7 +717,7 @@ async function fetchUpcomingMeetings() {
           const j = await r.json();
           const feat = j.feature || {};
           webinarCapacity = feat.webinar_capacity || null;
-          meetingCapacity = feat.large_meeting_capacity || feat.meeting_capacity || null;
+          meetingCapacity = feat.meeting_capacity || feat.large_meeting_capacity || null;
         } else if (r.status !== 400 && r.status !== 404) {
           errors.push(`settings/${email}: ${r.status}`);
         }
@@ -671,27 +729,39 @@ async function fetchUpcomingMeetings() {
       // 2b. Webinars list
       let webinars = [];
       try {
-        const r = await fetch(
-          `https://api.zoom.us/v2/users/${encodeURIComponent(email)}/webinars?type=upcoming&page_size=30`,
-          { headers: { Authorization: `Bearer ${token}` } }
-        );
-        if (r.ok) {
-          const j = await r.json();
-          webinars = j.webinars || [];
-        } else if (r.status !== 404 && r.status !== 400) {
-          // 404 = no upcoming list; 400 = user has no Webinar license. Expected.
-          errors.push(`webinars/${email}: ${r.status}`);
-        }
+        let cursor = '';
+        do {
+          const r = await zoomFetch(`https://api.zoom.us/v2/users/${encodeURIComponent(email)}/webinars?type=upcoming&page_size=300&next_page_token=${encodeURIComponent(cursor)}`, { headers: { Authorization: `Bearer ${token}` } });
+          if (!r.ok) {
+            if (r.status !== 404 && r.status !== 400) errors.push(`webinars/${email}: ${r.status}`);
+            if (r.status !== 400) scheduleReasons.push(`Webinar schedule could not be read (HTTP ${r.status})`);
+            break;
+          }
+          const j = await r.json(); webinars.push(...(j.webinars || [])); cursor = j.next_page_token || '';
+          if (cursor) await sleep(UPCOMING_PER_USER_DELAY_MS);
+        } while (cursor);
       } catch (e) {
         errors.push(`webinars/${email}: ${e.message}`);
+        scheduleReasons.push('Webinar schedule request failed');
       }
       await sleep(UPCOMING_PER_USER_DELAY_MS);
 
       // 2c. For each webinar, fetch registrant count (cheapest call: page_size=1)
       for (const w of webinars) {
+        let webinarRows = [w];
+        if (Number(w.type) === 9) {
+          try {
+            const detail = await zoomFetch(`https://api.zoom.us/v2/webinars/${encodeURIComponent(w.id)}`, {headers:{Authorization:`Bearer ${token}`}});
+            if (!detail.ok) throw Error(`HTTP ${detail.status}`);
+            const body = await detail.json();
+            if (!Array.isArray(body.occurrences)) throw Error('occurrences missing');
+            webinarRows = body.occurrences.filter(o=>o.status!=='deleted').map(o=>({...w,start_time:o.start_time,duration:o.duration||w.duration,occurrence_id:o.occurrence_id||null}));
+          } catch (e) { scheduleReasons.push(`Recurring webinar ${w.id} could not be expanded`); webinarRows=[]; }
+          await sleep(UPCOMING_PER_USER_DELAY_MS);
+        }
         let registrantsCount = null;
         try {
-          const r = await fetch(
+          const r = await zoomFetch(
             `https://api.zoom.us/v2/webinars/${encodeURIComponent(w.id)}/registrants?status=approved&page_size=1`,
             { headers: { Authorization: `Bearer ${token}` } }
           );
@@ -704,14 +774,15 @@ async function fetchUpcomingMeetings() {
         } catch (e) {
           errors.push(`registrants/${w.id}: ${e.message}`);
         }
-        events.push({
+        for (const occurrence of webinarRows) events.push({
           id: String(w.id),
+          occurrence_id: occurrence.occurrence_id || null,
           type: 'webinar',
           topic: w.topic || '',
-          start_time: w.start_time || null,
+          start_time: occurrence.start_time || null,
           host_email: email,
           host_name: hostName,
-          duration_min: w.duration || null,
+          duration_min: occurrence.duration || null,
           join_url: w.join_url || null,
           registrants_count: registrantsCount,
           participant_capacity: webinarCapacity,
@@ -724,32 +795,43 @@ async function fetchUpcomingMeetings() {
 
       // 2d. Regular meetings list
       try {
-        const r = await fetch(
-          `https://api.zoom.us/v2/users/${encodeURIComponent(email)}/meetings?type=upcoming&page_size=30`,
-          { headers: { Authorization: `Bearer ${token}` } }
-        );
-        if (r.ok) {
-          const j = await r.json();
-          for (const m of (j.meetings || [])) {
+        let cursor='';
+        do {
+          const r = await zoomFetch(`https://api.zoom.us/v2/users/${encodeURIComponent(email)}/meetings?type=upcoming&page_size=300&next_page_token=${encodeURIComponent(cursor)}`, { headers: { Authorization: `Bearer ${token}` } });
+          if (r.ok) {
+            const j = await r.json(); cursor=j.next_page_token||'';
+            for (const m of (j.meetings || [])) {
+              let meetingRows=[m];
+              if(Number(m.type)===8){
+                try{const detail=await zoomFetch(`https://api.zoom.us/v2/meetings/${encodeURIComponent(m.id)}`,{headers:{Authorization:`Bearer ${token}`}});if(!detail.ok)throw Error(`HTTP ${detail.status}`);const body=await detail.json();if(!Array.isArray(body.occurrences))throw Error('occurrences missing');meetingRows=body.occurrences.filter(o=>o.status!=='deleted').map(o=>({...m,start_time:o.start_time,duration:o.duration||m.duration,occurrence_id:o.occurrence_id||null}));}
+                catch(e){scheduleReasons.push(`Recurring meeting ${m.id} could not be expanded`);meetingRows=[];}
+                await sleep(UPCOMING_PER_USER_DELAY_MS);
+              }
+              for(const occurrence of meetingRows)
             events.push({
               id: String(m.id),
+              occurrence_id: occurrence.occurrence_id || null,
               type: 'meeting',
               topic: m.topic || '',
-              start_time: m.start_time || null,
+              start_time: occurrence.start_time || null,
               host_email: email,
               host_name: hostName,
-              duration_min: m.duration || null,
+              duration_min: occurrence.duration || null,
               join_url: m.join_url || null,
               registrants_count: null,         // regular meetings don't expose registrants the same way
               participant_capacity: meetingCapacity,
             });
-          }
-        } else if (r.status !== 404 && r.status !== 400) {
-          errors.push(`meetings/${email}: ${r.status}`);
-        }
+            }
+          } else { if (r.status !== 404 && r.status !== 400) errors.push(`meetings/${email}: ${r.status}`); scheduleReasons.push(`Meeting schedule could not be read (HTTP ${r.status})`); cursor=''; }
+          if(cursor)await sleep(UPCOMING_PER_USER_DELAY_MS);
+        } while(cursor);
       } catch (e) {
         errors.push(`meetings/${email}: ${e.message}`);
+        scheduleReasons.push('Meeting schedule request failed');
       }
+      u._availability = {account_type:u.type??null,meeting_capacity:meetingCapacity,webinar_capacity:webinarCapacity,schedule_coverage:{complete:scheduleReasons.length===0,reasons:[...new Set(scheduleReasons)]}};
+      completedUsers=userIndex+1;
+      upcomingState.progress={processed:completedUsers,total:users.length,current:null};
       await sleep(UPCOMING_PER_USER_DELAY_MS);
     }
 
@@ -760,11 +842,14 @@ async function fetchUpcomingMeetings() {
       next_fetch_at: Date.now() + UPCOMING_REFRESH_INTERVAL_MS,
       fetching: false,
       user_count: users.length,
+      hosts: users.map(u=>({email:u.email,host_name:`${u.first_name||''} ${u.last_name||''}`.trim(),...u._availability})).filter(u=>u.email),
       events,
       errors,
       fetch_duration_ms: Date.now() - startTs,
+      progress: {processed:completedUsers,total:users.length,current:null},
     };
     saveUpcomingToDisk();
+    pastEvents.observeUpcoming(events);
     console.log(`[upcoming] fetched ${events.length} events across ${users.length} users in ${(upcomingState.fetch_duration_ms/1000).toFixed(1)}s (errors: ${errors.length})`);
   } catch (e) {
     console.error('[upcoming] fatal:', e.message);
@@ -789,12 +874,15 @@ app.post('/api/upcoming-meetings/refresh', (req, res) => {
 // User clicks the "↻ Refresh from Zoom" button when they want fresh data.
 // Existing cached data loads from disk so the panel isn't empty on boot.
 loadUpcomingFromDisk();
+let pastEvents;
 
 // ---- API endpoints -------------------------------------------------------
 
 function runtimeStatus() {
   const engine = readEngine(DATA_DIR, process.env.BOT_BROWSER_ENGINE);
-  return {...readiness(REPO_ROOT), engine, browser: ENGINES[engine]};
+  const preflight=currentBrowserPreflight();
+  const joinReadiness={ok:engine!=='cloak'||preflight?.ok===true,engine,reason:engine==='cloak'&&!preflight?.ok?(preflight?.error||'Blank Cloak browser preflight has not passed in this dashboard process'):null};
+  return {...readiness(REPO_ROOT), engine, browser: ENGINES[engine],managerPid:process.pid,joinReadiness};
 }
 app.get('/api/runtime', (req, res) => res.json(runtimeStatus()));
 app.post('/api/browser', (req, res) => {
@@ -835,12 +923,54 @@ app.get('/api/meeting/:id', (req, res) => {
   res.json({ state, events, event_count: events.length });
 });
 
+function reportForMeeting(meeting) {
+  const events = readEvents(MEETINGS_DIR, meeting.meeting_id);
+  return buildMeetingReport(meeting, events, computeStats(meeting.meeting_id) || {});
+}
+
+function persistMeetingReport(meeting) {
+  const report = reportForMeeting(meeting);
+  const dir = path.join(MEETINGS_DIR, String(meeting.meeting_id));
+  fs.mkdirSync(dir, { recursive: true });
+  const target = path.join(dir, 'report.json');
+  fs.writeFileSync(`${target}.tmp`, JSON.stringify(report, null, 2));
+  fs.renameSync(`${target}.tmp`, target);
+  return report;
+}
+
+app.get('/api/meeting/:id/report', (req, res) => {
+  const meeting = readJsonSafe(path.join(MEETINGS_DIR, req.params.id, 'state.json'));
+  if (!meeting) return res.status(404).json({ error: 'not found' });
+  try { return res.json(persistMeetingReport(meeting)); }
+  catch (error) { return res.status(500).json({ error: error.message }); }
+});
+
+const slackReporter = new SlackLifecycleReporter({
+  webhookUrl: process.env.SLACK_WEBHOOK_URL,
+  stateFile: path.join(DATA_DIR, 'slack_notified.json'),
+  intervalMinutes: process.env.SLACK_ATTENDANCE_INTERVAL_MINUTES || 30,
+});
+
+async function runLifecycleReporting() {
+  const meetings = listMeetings();
+  for (const meeting of meetings) {
+    if (meeting.status === 'ended') {
+      try { persistMeetingReport(meeting); }
+      catch (error) { console.error('[report] persist failed:', error.message); }
+    }
+  }
+  try { await slackReporter.tick(meetings, reportForMeeting); }
+  catch (error) { console.error('[slack] lifecycle notification failed:', error.message); }
+}
+setInterval(() => runLifecycleReporting().catch(() => {}), 15_000);
+setTimeout(() => runLifecycleReporting().catch(() => {}), 2_000);
+
 app.post('/api/spawn', async (req, res) => {
+  const joinReadiness=runtimeStatus().joinReadiness;
+  if (!joinReadiness.ok) return res.status(503).json({code:'BROWSER_NOT_READY',error:`Cloak browser is not ready in this dashboard process: ${joinReadiness.reason}. Start the dashboard from the logged-in GUI service or normal Terminal, then retry.`});
   const { url, profile_id, title, scheduled_start_time, playback_start_time } = req.body || {};
   try { profileStore.select(profile_id); } catch(e) { return res.status(400).json({error:e.message}); }
-  if (playback_start_time && (typeof playback_start_time !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?(?:Z|[+-]\d\d:\d\d)$/.test(playback_start_time) || !Number.isFinite(Date.parse(playback_start_time)))) {
-    return res.status(400).json({error:'Playback start must be an ISO date and time with a timezone'});
-  }
+  if (playback_start_time && (typeof playback_start_time !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?(?:Z|[+-]\d\d:\d\d)$/.test(playback_start_time) || !Number.isFinite(Date.parse(playback_start_time)))) return res.status(400).json({error:'Playback start must be an ISO date and time with a timezone'});
   if (!url) return res.status(400).json({ error: 'url required' });
   const { meeting_id, tk } = await parseZoomUrl(url);
   if (!meeting_id) {
@@ -869,7 +999,9 @@ app.post('/api/spawn', async (req, res) => {
     const live = profile_id === 'new' ? await findLiveEvent(meeting_id).catch(()=>null) : null;
     const profileEnv = profileStore.prepare(meeting_id, profile_id, title);
     const info = spawnPair(meeting_id, tk, {...profileEnv, WEBINAR_PLAYBACK_START_TIME: playback_start_time || ''});
-    if (profile_id === 'new') profileStore.queue(meeting_id, title || live?.topic, live?.start_time, live?.uuid, scheduled_start_time);
+    if (profile_id === 'new') {
+      profileStore.queue(meeting_id, title || live?.topic, live?.start_time, live?.uuid, scheduled_start_time);
+    }
     res.json({
       ok: true,
       meeting_id,
@@ -881,30 +1013,12 @@ app.post('/api/spawn', async (req, res) => {
   }
 });
 
-app.post('/api/stop/:id', (req, res) => {
+app.post('/api/stop/:id', async (req, res) => {
   const id = req.params.id;
-  const ok = stopPair(id);
+  const ok = await stopPair(id);
   if (!ok) return res.status(404).json({ error: 'no running process for this meeting' });
   res.json({ ok: true });
 });
-
-async function findLiveEvent(id) {
-  const token = await getS2SAccessToken();
-  if (!token) return null;
-  for (const kind of ['webinars', 'meetings']) {
-    let cursor = '';
-    do {
-      const url = 'https://api.zoom.us/v2/metrics/' + kind + '?type=live&page_size=100&next_page_token=' + encodeURIComponent(cursor);
-      const response = await fetch(url, {headers:{Authorization:'Bearer ' + token}, signal:AbortSignal.timeout(10000)});
-      if (!response.ok) break;
-      const page = await response.json();
-      const found = (page[kind] || []).find(event => String(event.id) === String(id));
-      if (found) return found;
-      cursor = page.next_page_token || '';
-    } while (cursor);
-  }
-  return null;
-}
 
 // ---- CSAT poll config + results -----------------------------------------
 // Configures the bridge's CSAT scheduler by writing csat_config.json into
@@ -982,6 +1096,78 @@ async function getS2SAccessToken() {
     _s2sLastError = `S2S token exception: ${e.message}`;
     return null;
   }
+}
+
+const zoomReports = createZoomReports({ meetingsDir: MEETINGS_DIR, getToken: getS2SAccessToken });
+pastEvents=createPastEvents({dataDir:DATA_DIR,getToken:getS2SAccessToken,localMeetings:listMeetings,upcoming:()=>upcomingState,readReportMeta:zoomReports.readMeta});
+pastEvents.observeUpcoming(upcomingState.events);
+app.get('/api/past-events',(_req,res)=>res.json(pastEvents.snapshot()));
+function pastReportEvent(req) { return pastEvents.snapshot().events.find(e => e.occurrence_key === req.query.key); }
+const reportHtml = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+app.get('/api/past-events/report', async (req, res) => {
+  const event = pastReportEvent(req);
+  if (!event) return res.status(404).send('Past occurrence not found');
+  const id = event.uuid || event.id;
+  let meta;
+  try { meta = await zoomReports.fetchMeta(id, { type: event.type, force: req.query.force === '1' }); }
+  catch (error) { meta = { ok: false, reason: error.message }; }
+  const key = encodeURIComponent(event.occurrence_key);
+  const field = (label, value) => `<p><strong>${reportHtml(label)}:</strong> ${reportHtml(value == null ? 'Unavailable' : value)}</p>`;
+  const body = `<h1>${reportHtml(event.topic || event.id)}</h1>${field('Type', event.type)}${field('Occurrence', event.start_time)}${field('Webinar or meeting ID', event.id)}${field('Reported participants', event.participants_count)}${meta.ok ? field('Attendee sessions', meta.attendee_sessions) + (event.type === 'webinar' && !event.uuid ? field('Registrants', meta.registrants_total) : '') : `<p role="alert">Zoom report unavailable: ${reportHtml(meta.reason || 'Unknown error')}</p>`}<p><a href="/api/past-events/report/attendees.csv?key=${key}">Download attendees CSV</a>${event.type === 'webinar' && !event.uuid ? ` · <a href="/api/past-events/report/registrants.csv?key=${key}">Download registrants CSV</a>` : ''}</p>`;
+  res.type('html').send(`<!doctype html><html><head><meta charset="utf-8"><title>Past event report</title><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="font:16px system-ui;max-width:48rem;margin:2rem auto;padding:0 1rem">${body}</body></html>`);
+});
+for (const [kind, build] of [['attendees', zoomReports.attendeesCsv], ['registrants', zoomReports.registrantsCsv]]) {
+  app.get(`/api/past-events/report/${kind}.csv`, async (req, res) => {
+    const event = pastReportEvent(req);
+    if (!event) return res.status(404).send('Past occurrence not found');
+    if (kind === 'registrants' && (event.type !== 'webinar' || event.uuid)) return res.status(404).send('Occurrence-specific registrant report unavailable');
+    const token = await getS2SAccessToken();
+    if (!token) return res.status(503).send('Zoom report authentication unavailable');
+    try { const csv = await build(token, event.uuid || event.id, event.type); res.type('text/csv; charset=utf-8'); res.setHeader('Content-Disposition', `attachment; filename="${kind}-${event.id}.csv"`); res.send(csv); }
+    catch (error) { res.status(error.status || 502).send(`Zoom ${kind} report unavailable: ${error.message}`); }
+  });
+}
+app.post('/api/past-events/refresh',(req,res)=>{const days=req.body?.days==null?7:Number(req.body.days),force=req.body?.force===true;if(![7,14,30,45,60,90].includes(days))return res.status(400).json({error:'Range must be 7, 14, 30, 45, 60, or 90 days'});if(pastEvents.snapshot().fetching)return res.status(409).json({error:'Past event refresh already running'});if(!pastEvents.needsRefresh(days,force))return res.json({ok:true,started:false,cached:true,coverage:pastEvents.snapshot().coverage});pastEvents.refresh({days,force}).catch(error=>console.error('[past] refresh:',error.message));res.json({ok:true,started:true});});
+setTimeout(()=>pastEvents.refresh().catch(error=>console.error('[past] initial refresh:',error.message)),5000);
+let reportPassRunning = false;
+async function ensureReportMetaForEnded() {
+  if (reportPassRunning) return;
+  reportPassRunning = true;
+  try { await zoomReports.ensureEndedMeta(listMeetings()); }
+  catch (error) { console.error('[reports] meta pass error:', error.message); }
+  finally { reportPassRunning = false; }
+}
+setInterval(ensureReportMetaForEnded, 60_000);
+setTimeout(ensureReportMetaForEnded, 2_000);
+
+app.get('/api/meeting/:id/report-meta', async (req, res) => {
+  try { res.json(await zoomReports.fetchMeta(req.params.id, { force: req.query.force === '1' })); }
+  catch (error) { res.status(error.status || 500).json({ ok: false, reason: error.message }); }
+});
+for (const [kind, build] of [['attendees', zoomReports.attendeesCsv], ['registrants', zoomReports.registrantsCsv]]) {
+  app.get(`/api/meeting/:id/${kind}.csv`, async (req, res) => {
+    const token = await getS2SAccessToken();
+    if (!token) return res.status(503).send('S2S OAuth not configured');
+    try {
+      const csv = await build(token, req.params.id);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${kind}-${encodeURIComponent(req.params.id)}.csv"`);
+      res.send(csv);
+    } catch (error) { res.status(error.status || 500).send(`Failed to build ${kind} report: ${error.message}`); }
+  });
+}
+
+async function findLiveEvent(id) {
+ const token=await getS2SAccessToken(); if(!token)return null;
+ for(const kind of ['webinars','meetings']) {
+  let cursor='';
+  do {
+   const r=await fetch('https://api.zoom.us/v2/metrics/'+kind+'?type=live&page_size=100&next_page_token='+encodeURIComponent(cursor),{headers:{Authorization:'Bearer '+token},signal:AbortSignal.timeout(10000)});
+   if(!r.ok)break;
+   const page=await r.json();const found=(page[kind]||[]).find(e=>String(e.id)===String(id));if(found)return found;cursor=page.next_page_token||'';
+  }while(cursor);
+ }
+ return null;
 }
 
 async function fetchCsatResults(meetingId) {
@@ -1118,7 +1304,6 @@ process.on('SIGTERM', shutdown);
 
 const DIRECTORY_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Om Asnani AI · CloakBrowser</title>
 <link rel="preconnect" href="https://rsms.me/"><link rel="stylesheet" href="https://rsms.me/inter/inter.css">
-<link rel="stylesheet" href="/profile-assets/profiles.css">
 <style>
   :root {
     --bg: #0a0d12; --bg-elev: #11151c; --bg-card: #161b24;
@@ -1178,6 +1363,12 @@ const DIRECTORY_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-
   .pp-source.dim { background: var(--gray-bg, rgba(139,148,158,0.12)); color: var(--text-mute); }
 
   /* Stats strip on each card */
+  .reports-strip { background: var(--bg-elev); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-size: 12px; }
+  .rep-title { font-weight: 600; margin-bottom: 5px; }
+  .rep-row { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
+  .rep-kind { flex: 1; color: var(--text-dim); }
+  .rep-link { color: var(--accent); cursor: pointer; white-space: nowrap; }
+  .rep-note { color: var(--text-mute); font-size: 11px; }
   .stats-strip { display: flex; gap: 6px; flex-wrap: wrap; padding-top: 8px; border-top: 1px solid var(--border); }
   .stat-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; background: var(--bg-elev); border: 1px solid var(--border); border-radius: 5px; font-size: 11px; color: var(--text-mute); text-transform: uppercase; letter-spacing: 0.04em; font-weight: 500; }
   .stat-chip .chip-v { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; text-transform: none; letter-spacing: normal; font-size: 12px; }
@@ -1232,10 +1423,11 @@ const DIRECTORY_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-
   .upcoming-controls select { padding-right: 24px; }
   .upcoming-controls button:hover { border-color: var(--accent); }
   .upcoming-controls button:disabled { opacity: 0.5; cursor: default; }
-  .upcoming-list { background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
-  .upcoming-row { display: grid; grid-template-columns: 28px 1fr 170px 160px 130px 110px; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--border); font-size: 13px; }
+  .upcoming-list { background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px; }
+  .upcoming-row { display: grid; grid-template-columns: 28px minmax(140px,1fr) 150px 110px 110px minmax(310px,auto); align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--border); font-size: 13px; }
   .upcoming-row:last-child { border-bottom: none; }
   .upcoming-row:hover { background: rgba(88,166,255,0.04); }
+  .upcoming-row:has(.playback-settings[open]) { position: relative; z-index: 2; }
   .upcoming-row .type-icon { font-size: 14px; text-align: center; opacity: 0.8; }
   .upcoming-row .topic { font-weight: 500; color: var(--text); word-break: break-word; min-width: 0; line-height: 1.4; }
   .upcoming-row .topic .typetag { font-size: 9px; color: var(--text-mute); margin-left: 8px; text-transform: uppercase; letter-spacing: 0.05em; }
@@ -1261,6 +1453,39 @@ const DIRECTORY_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-
   .upcoming-row .add-btn:hover { background: var(--accent); color: white; }
   .upcoming-row .add-btn:disabled { opacity: 0.4; cursor: default; }
   .upcoming-row .add-btn.active { background: rgba(63,185,80,0.12); color: var(--green); border-color: rgba(63,185,80,0.3); }
+  .past-head { display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin:0 0 12px; }
+  .past-controls { display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end; }
+  .past-controls select,.past-controls button,.past-pagination button { padding:7px 10px;border:1px solid var(--border);border-radius:7px;background:var(--bg-elev);color:var(--text);font:12px 'Inter',sans-serif; }
+  .past-controls button { cursor:pointer; }
+  .past-controls button:disabled,.past-pagination button:disabled { opacity:.5;cursor:default; }
+  .past-coverage { color:var(--text-dim);font-size:11px;line-height:1.4;margin-top:3px;max-width:700px; }
+  .past-list { display:flex;flex-direction:column;gap:6px; }
+  .past-card { background:var(--bg-card);border:1px solid var(--border);border-radius:9px;padding:10px 14px;display:flex;flex-direction:column;gap:7px;min-width:0; }
+  .past-card:hover { border-color:var(--blue-border); }
+  .past-card-head { display:flex;justify-content:space-between;align-items:flex-start;gap:12px; }
+  .past-topic { min-width:0;font-size:13px;font-weight:500;line-height:1.35;word-break:break-word; }
+  .past-type { display:inline;color:var(--text-mute);font-size:10px;font-weight:500;margin-right:7px; }
+  .past-subtitle { color:var(--text-dim);font-size:11px;line-height:1.4; }
+  .past-status { font-size:10px;font-weight:600;white-space:nowrap;padding:5px 8px;border:1px solid var(--border);border-radius:6px; }
+  .past-status.joined { color:var(--green);border-color:rgba(63,185,80,.3);background:rgba(63,185,80,.08); }.past-status.not_joined { color:var(--text-dim); }.past-status.attempted,.past-status.failed,.past-status.unknown { color:var(--amber);border-color:rgba(210,153,34,.3); }
+  .past-card .stats-strip { padding-top:6px;gap:4px;flex-wrap:wrap;border-top:1px dashed var(--border); }
+  .past-card .stats-strip .stat-chip { font-size:10px;padding:1px 6px; }
+  .past-card .reports-strip { display:flex;flex-direction:column;gap:7px;padding:10px 0 0;margin-top:2px;border:0;border-top:1px solid var(--border);border-radius:0;background:transparent; }
+  .past-card .rep-title { font-size:10px;text-transform:uppercase;letter-spacing:.05em;color:var(--text-mute);font-weight:600; }
+  .past-card .rep-row { display:flex;align-items:center;gap:8px;flex-wrap:wrap; }
+  .past-card .rep-kind { font-size:12px;color:var(--text-dim);min-width:200px; }
+  .past-card .rep-kind b { color:var(--text); }
+  .past-card .rep-note { color:var(--text-mute);font-size:10px; }
+  .past-card .rep-link { display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:600;padding:3px 10px;border-radius:6px;cursor:pointer;border:1px solid transparent;text-decoration:none; }
+  .past-card .rep-link.csv { background:rgba(63,185,80,.12);color:var(--green);border-color:rgba(63,185,80,.3); }
+  .past-card .rep-link.zoom { background:rgba(88,166,255,.1);color:var(--accent);border-color:rgba(88,166,255,.3); }
+  .past-pagination { display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:10px;color:var(--text-dim);font-size:11px; }
+  .past-empty { padding:24px;color:var(--text-dim);font-size:12px;text-align:center; }
+  .upcoming-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; }
+  .upcoming-actions .profile-choice { margin: 0; min-width: 0; }
+  .upcoming-actions .profile-choice select { margin: 0; width: 180px; }
+  .upcoming-actions .add-btn { white-space: nowrap; }
+  .upcoming-join-error { grid-column:2 / -1;color:var(--red);font-size:11px;line-height:1.4; }
   .upcoming-empty { padding: 36px; text-align: center; color: var(--text-mute); font-size: 13px; }
   .grid-section-title { font-size: 18px; font-weight: 600; letter-spacing: -0.01em; margin: 0 0 14px; }
 
@@ -1276,10 +1501,18 @@ const DIRECTORY_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-
   .tab-panel { animation: tabFade 0.15s ease; }
   @keyframes tabFade { from { opacity: 0; transform: translateY(2px); } to { opacity: 1; transform: none; } }
   @media (max-width: 1000px) {
-    .upcoming-row { grid-template-columns: 28px 1fr 110px; }
+    .upcoming-row { grid-template-columns: 28px minmax(0,1fr) minmax(290px,auto); }
     .upcoming-row .when, .upcoming-row .capacity, .upcoming-row .host { display: none; }
   }
-</style></head><body>
+  @media (max-width: 620px) {
+    .upcoming-row { grid-template-columns: 28px minmax(0,1fr); }
+    .upcoming-actions { grid-column: 2; justify-content: flex-start; flex-wrap: wrap; }
+    .upcoming-actions .profile-choice select { width: min(52vw,190px); }
+    .past-head { display:block; }.past-controls { justify-content:flex-start;margin-top:10px; }
+    .past-card { padding:10px 14px; }
+  }
+</style><link rel="stylesheet" href="/profile-assets/profiles.css">
+</head><body>
 <div class="wrap">
   <h1>Om Asnani AI · live meetings</h1>
   <div class="add-form">
@@ -1291,14 +1524,14 @@ const DIRECTORY_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-
     <span id="browserSaveStatus" role="status">Applies to new bots. Stop and re-add to switch a running bot.</span>
   </div>
   <div class="subtitle" id="runtimeStatus">CloakBrowser · checking configuration…</div>
+  <div class="status err" id="joinReadinessNotice" role="status" hidden></div>
   <div class="subtitle" id="subtitle">loading…</div>
 
   <form class="add-form" id="addForm" onsubmit="return false">
     <label>+ Add meeting:</label>
     <input type="text" id="urlInput" placeholder="paste Zoom meeting URL or just the ID (e.g. https://zoom.us/j/89168839177 or 89168839177)">
-    <select id="manualProfile" aria-label="Webinar profile for pasted meeting"><option value="">Select webinar profile…</option></select>
-    <input id="playbackStartTime" type="text" aria-label="Actual recording playback start, ISO date and time with timezone" placeholder="Playback start, e.g. 2026-09-19T10:00:00+05:30">
-    <button id="addBtn" type="submit">Join</button>
+    <select id="manualProfile" aria-label="Webinar profile for pasted meeting"><option value="">Select webinar profile…</option></select><input id="playbackStartTime" type="text" aria-label="Actual recording playback start, ISO date and time with timezone" placeholder="Playback start, e.g. 2026-09-19T10:00:00+05:30"><button id="addBtn" type="submit" disabled>Join</button>
+    <div class="form-hint">For recording reruns, enter the actual time playback began, including timezone. Current-topic questions use this time to locate the previous two minutes. Leave blank for live events.</div>
     <div class="form-hint">The bot fetches a panelist join token automatically via your S2S OAuth app — no need for <code>?tk=…</code> in the URL. Works for <b>webinars on your Zoom account</b>; regular meetings without panelists aren't supported.</div>
     <div class="status" id="addStatus"></div>
   </form>
@@ -1337,11 +1570,8 @@ const DIRECTORY_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-
   </section>
 
   <section class="tab-panel" id="panelPast" hidden>
-    <div id="gridPast" class="grid"></div>
-    <div id="pastEmpty" class="empty-card" style="display:none">
-      <div class="empty-icon">◌</div>
-      No past meetings yet. Once the bot finishes a meeting, it'll appear here with full chat history + stats.
-    </div>
+    <div class="past-head"><div><div id="pastMeta" class="upcoming-meta">Loading completed sessions…</div><div id="pastCoverage" class="past-coverage" role="status"></div></div><div class="past-controls"><select id="pastWindow" aria-label="Past date range"><option value="yesterday">Yesterday</option><option value="24h">Last 24 hours</option><option value="7d" selected>Last 7 days</option><option value="14d">Last 14 days</option><option value="30d">Last 30 days</option><option value="45d">Last 45 days</option><option value="60d">Last 60 days</option><option value="90d">Last 90 days</option></select><select id="pastBotFilter" aria-label="Bot status"><option value="all">All bot statuses</option><option value="joined">Bot joined</option><option value="not_joined">Did not join</option><option value="review">Needs review</option></select><button id="pastRefresh" type="button">↻ Refresh from Zoom</button></div></div>
+    <div id="pastTable" class="past-list"></div><div id="pastPagination" class="past-pagination"></div>
   </section>
 </div>
 <script>
@@ -1416,10 +1646,24 @@ function renderCard(m) {
         \${s.negative_markers > 0 ? '<span class="neg">· <b>' + s.negative_markers + '</b> negative marker' + (s.negative_markers > 1 ? 's' : '') + '</span>' : ''}
       </div>
       \${repeatRow ? '<div class="repeat-row"><span class="pp-mute">repeated Qs:</span> ' + repeatRow + '</div>' : ''}
+      \${renderReports(m, isEnded)}
       \${renderCsatBlock(m, isLive, isEnded)}
       <div class="origin">\${escape(m.bridge_url || 'meeting #' + m.meeting_id)}</div>
       <div class="arrow">→</div>
     </a>\`;
+}
+
+function renderReports(m, isEnded) {
+  if (!isEnded) return '';
+  const report = m.report_meta;
+  if (!report?.ok) return '<div class="reports-strip"><div class="rep-title">📄 Reports</div><div class="rep-kind">' + (report?.reason ? 'Unavailable — ' + escape(report.reason) : 'Fetching report data…') + '</div></div>';
+  const id = encodeURIComponent(m.meeting_id);
+  const zoom = report.zoom_url ? '<span class="rep-link" onclick="event.preventDefault();event.stopPropagation();window.open(&quot;' + escape(report.zoom_url) + '&quot;,&quot;_blank&quot;)">↗ Zoom</span>' : '';
+  const attendees = report.attendee_sessions == null ? '—' : report.attendee_sessions.toLocaleString() + ' join sessions';
+  const registrants = report.registrants_total == null ? '—' : report.registrants_total.toLocaleString();
+  return '<div class="reports-strip"><div class="rep-title">📄 Reports</div>' +
+    '<div class="rep-row"><span class="rep-kind">Attendees · <b>' + attendees + '</b> <span class="rep-note">CSV = unique people</span></span><span class="rep-link" onclick="event.preventDefault();event.stopPropagation();window.location=&quot;/api/meeting/' + id + '/attendees.csv&quot;">⬇ CSV</span>' + zoom + '</div>' +
+    '<div class="rep-row"><span class="rep-kind">Registrants · <b>' + registrants + '</b></span><span class="rep-link" onclick="event.preventDefault();event.stopPropagation();window.location=&quot;/api/meeting/' + id + '/registrants.csv&quot;">⬇ CSV</span>' + zoom + '</div></div>';
 }
 
 function renderCsatBlock(m, isLive, isEnded) {
@@ -1497,6 +1741,13 @@ async function editCsatConfig(meetingId, existing) {
 
 const browserSelector = document.getElementById('browserEngine');
 let savingBrowser = false;
+let joinReadiness = null;
+function browserJoinReady() { return browserSelector.value !== 'cloak' || joinReadiness?.ok === true; }
+function browserJoinExplanation() {
+  const reason = String(joinReadiness?.reason || 'the browser launch check has not passed');
+  const detail = reason.includes('launchPersistentContext') ? 'CloakBrowser failed to start before Zoom opened.' : reason.slice(0, 140);
+  return detail + ' Open Install-Cloak-Service.command from this project in Finder once, then reload the dashboard. No webinar join was attempted.';
+}
 browserSelector.addEventListener('change', async () => {
   savingBrowser = true;
   browserSelector.disabled = true;
@@ -1516,28 +1767,46 @@ browserSelector.addEventListener('change', async () => {
 
 async function refresh() {
   try {
+    const wasJoinReady = browserJoinReady();
     const runtimeResponse = await fetch('/api/runtime', {cache: 'no-store'});
     const runtime = await runtimeResponse.json();
     if (!savingBrowser) browserSelector.value = runtime.engine;
+    joinReadiness = runtime.joinReadiness || null;
     document.getElementById('runtimeStatus').textContent = runtime.browser + ' · ' +
       (runtime.llmCheck && !runtime.llmCheck.ok ? 'Last AI test failed: ' + runtime.llmCheck.message :
        !runtime.aiKeyConfigured ? 'AI replies unavailable: configure OPENROUTER_API_KEY in .env' :
        runtime.answersEnabled ? 'AI replies enabled' : 'AI replies paused in configuration') +
-      ' · ' + (runtime.scheduledMessagesConfigured ? 'scheduled messages configured' : 'no scheduled-message file');
+      ' · ' + (runtime.scheduledMessagesConfigured ? 'scheduled messages configured' : 'no scheduled-message file') +
+      ' · RAG ' + (runtime.ragConfigured ? 'ready' : 'not built') +
+      ' · Slack ' + (runtime.slackConfigured ? 'ready' : 'not configured') +
+      ' · transcript ' + (runtime.rtmsConfigured ? 'RTMS ready' : 'captions only') +
+      (runtime.engine === 'cloak' ? (browserJoinReady() ? ' · browser launch check passed' : ' · bot joining unavailable: ' + (joinReadiness?.reason || 'browser launch check pending')) : '');
+    const readinessNotice = document.getElementById('joinReadinessNotice');
+    readinessNotice.hidden = browserJoinReady();
+    readinessNotice.textContent = browserJoinReady() ? '' : 'Bot joining is unavailable in this dashboard. ' + browserJoinExplanation();
+    document.getElementById('addBtn').disabled = !document.getElementById('manualProfile').value;
+    document.getElementById('addBtn').textContent = browserJoinReady() ? 'Join' : 'Check readiness';
     const r = await fetch('/api/meetings', { cache: 'no-store' });
     const j = await r.json();
     const live  = j.meetings.filter(m => m.status === 'live');
-    const ended = j.meetings.filter(m => m.status !== 'live');
+    const previousAttempts = [...latestAttemptById.values()].map(m => [m.meeting_id,m.status,m.join_state,m.last_seen_at].join(':')).join('|');
+    latestAttemptById.clear();
+    for (const meeting of j.meetings) if (!latestAttemptById.has(String(meeting.meeting_id))) latestAttemptById.set(String(meeting.meeting_id), meeting);
+    for (const id of spawnedMeetingIds) {
+      const attempt = latestAttemptById.get(id);
+      if (attempt && (attempt.status === 'ended' || attempt.join_state === 'failed')) spawnedMeetingIds.delete(id);
+    }
+    const currentAttempts = [...latestAttemptById.values()].map(m => [m.meeting_id,m.status,m.join_state,m.last_seen_at].join(':')).join('|');
+    if ((previousAttempts !== currentAttempts || wasJoinReady !== browserJoinReady()) && !document.getElementById('panelUpcoming').hidden) refreshUpcoming();
 
     // Update tab counts
     document.getElementById('cntLive').textContent = live.length;
-    document.getElementById('cntPast').textContent = ended.length;
 
     // Subtitle summary
     if (j.count === 0) {
       subtitle.textContent = 'No meetings connected yet. Use the Upcoming tab or paste a URL.';
     } else {
-      subtitle.textContent = live.length + ' live · ' + ended.length + ' past';
+      subtitle.textContent = live.length + ' live · completed sessions in Past';
     }
 
     // Live panel
@@ -1551,16 +1820,6 @@ async function refresh() {
       gridLive.innerHTML = live.map(renderCard).join('');
     }
 
-    // Past panel
-    const gridPast = document.getElementById('gridPast');
-    const pastEmpty = document.getElementById('pastEmpty');
-    if (ended.length === 0) {
-      gridPast.innerHTML = '';
-      pastEmpty.style.display = '';
-    } else {
-      pastEmpty.style.display = 'none';
-      gridPast.innerHTML = ended.map(renderCard).join('');
-    }
   } catch (e) {
     subtitle.textContent = 'failed to load: ' + e.message;
   }
@@ -1579,6 +1838,7 @@ try { initialTab = localStorage.getItem('omasnani-tab') || 'live'; } catch {}
 switchTab(initialTab);
 
 addForm.addEventListener('submit', async () => {
+  if (!browserJoinReady()) { addStatus.className='status err'; addStatus.textContent=browserJoinExplanation(); return; }
   const url = urlInput.value.trim();
   if (!url) return;
   addBtn.disabled = true; addBtn.textContent = 'spawning…';
@@ -1592,14 +1852,14 @@ addForm.addEventListener('submit', async () => {
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || 'spawn failed');
     addStatus.className = 'status ok';
-    addStatus.textContent = 'spawned bridge on ' + j.bridge_url + ' — bot joining meeting ' + j.meeting_id + '…';
+    addStatus.textContent = 'Bot process started for meeting ' + j.meeting_id + '; waiting for Zoom admission…';
     urlInput.value = '';
     setTimeout(refresh, 2000);
   } catch (e) {
     addStatus.className = 'status err';
     addStatus.textContent = e.message;
   } finally {
-    addBtn.disabled = false; addBtn.textContent = 'Join';
+    addBtn.disabled = !document.getElementById('manualProfile').value; addBtn.textContent = browserJoinReady() ? 'Join' : 'Check readiness';
   }
 });
 
@@ -1612,6 +1872,29 @@ const upcomingMeta = document.getElementById('upcomingMeta');
 const upcomingWindow = document.getElementById('upcomingWindow');
 const upcomingRefreshBtn = document.getElementById('upcomingRefresh');
 const spawnedMeetingIds = new Set();
+const latestAttemptById = new Map();
+
+function currentUpcomingAttempt(event) {
+  const attempt = latestAttemptById.get(String(event.id));
+  if (!attempt) return null;
+  const start = Date.parse(event.start_time || '');
+  const observed = Number(attempt.last_seen_at || attempt.joined_at || 0);
+  // A recurring webinar ID can appear on several dates. Never carry a prior
+  // occurrence's failed or joined state onto the next occurrence.
+  if (Number.isFinite(start) && Number.isFinite(observed) && observed && Math.abs(observed - start) > 12 * 3600000) return null;
+  return attempt;
+}
+function isUpcomingAttemptActive(event) {
+  const attempt = currentUpcomingAttempt(event);
+  return (attempt && attempt.join_state !== 'failed' && attempt.status !== 'ended') || spawnedMeetingIds.has(String(event.id));
+}
+function upcomingJoinError(attempt) {
+  if (!attempt || attempt.join_state !== 'failed') return '';
+  const raw = String(attempt.join_error || '');
+  if (raw.includes('launchPersistentContext') && raw.includes('SIGABRT')) return 'Bot could not join: CloakBrowser crashed while starting Chromium, before Zoom opened.';
+  if (raw.includes('launchPersistentContext')) return 'Bot could not join: CloakBrowser failed to start, before Zoom opened.';
+  return 'Bot could not join. Open the attempt details for the error.';
+}
 
 function fmtAbsTime(iso) {
   if (!iso) return '—';
@@ -1656,6 +1939,7 @@ function filterByWindow(events, window) {
 }
 
 async function addUpcomingToBot(event, btn) {
+  if (!browserJoinReady()) { alert(browserJoinExplanation()); return; }
   btn.disabled = true;
   btn.textContent = 'spawning…';
   try {
@@ -1668,7 +1952,7 @@ async function addUpcomingToBot(event, btn) {
     if (!r.ok) throw new Error(j.error || 'spawn failed');
     spawnedMeetingIds.add(String(event.id));
     btn.classList.add('active');
-    btn.textContent = '✓ Bot joining';
+    btn.textContent = '◌ Bot starting';
     setTimeout(refresh, 2000);
   } catch (e) {
     btn.disabled = false;
@@ -1731,7 +2015,9 @@ function renderUpcoming(data) {
   }
 
   const rows = filtered.map(e => {
-    const isLive = spawnedMeetingIds.has(String(e.id));
+    const attempt = currentUpcomingAttempt(e);
+    const isLive = isUpcomingAttemptActive(e);
+    const failed = attempt?.join_state === 'failed';
     const tcls = timeClass(e.start_time);
     const regCur = e.registrants_count;
     const partCap = e.participant_capacity;
@@ -1764,15 +2050,15 @@ function renderUpcoming(data) {
       \${partCell}
       <div class="upcoming-actions">
         \${profileControl(e)}
-        <button class="add-btn \${isLive ? 'active' : ''}" \${isLive ? 'disabled' : ''}>\${isLive ? '✓ Bot joining' : 'Add to bot'}</button>
+        <button class="add-btn \${isLive ? 'active' : ''}" disabled>\${isLive ? (attempt?.admitted_at ? '✓ Bot live' : '◌ Starting bot') : !browserJoinReady() ? 'Check readiness' : failed ? 'Retry bot' : 'Add to bot'}</button>
       </div>
+      \${failed ? '<div class="upcoming-join-error" role="alert">' + escape(upcomingJoinError(attempt)) + '</div>' : ''}
     </div>\`;
   }).join('');
   upcomingTable.innerHTML = '<div class="upcoming-list">' + rows + '</div>';
 
   // Wire up Add buttons
   upcomingTable.querySelectorAll('.add-btn').forEach((btn, idx) => {
-    if (btn.disabled) return;
     btn.onclick = () => addUpcomingToBot(filtered[idx], btn);
   });
   bindProfileChoices(filtered);
@@ -1811,7 +2097,7 @@ refreshUpcoming();
 // While fetching, poll every 5s; otherwise every 30s
 setInterval(refreshUpcoming, 15000);
 /* PROFILE_SCRIPT */
-</script></body></html>`;
+</script><script src="/profile-assets/past.js" defer></script></body></html>`;
 
 const READONLY_DASHBOARD_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Ended meeting · Om Asnani AI</title>
 <link rel="preconnect" href="https://rsms.me/"><link rel="stylesheet" href="https://rsms.me/inter/inter.css">
@@ -1828,6 +2114,10 @@ const READONLY_DASHBOARD_HTML = `<!doctype html><html lang="en"><head><meta char
   .title { font-size: 18px; font-weight: 600; margin-top: 2px; }
   .stats-row { display: flex; gap: 24px; flex-shrink: 0; font-size: 12px; color: var(--text-mute); }
   .stat-v { color: var(--text); font-weight: 600; font-size: 15px; font-variant-numeric: tabular-nums; }
+  .report { max-width: 1200px; margin: 18px auto 0; padding: 0 28px; display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); gap: 8px; }
+  .report-cell { background: var(--bg-card); border: 1px solid var(--border); border-radius: 9px; padding: 12px 14px; }
+  .report-label { color: var(--text-mute); font-size: 10px; text-transform: uppercase; letter-spacing: .07em; }
+  .report-value { margin-top: 4px; font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; }
   .feed { max-width: 1200px; margin: 0 auto; padding: 22px 28px 60px; }
   .card { background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 8px; display: grid; grid-template-columns: 36px 1fr auto; gap: 12px; align-items: start; }
   .avatar { width: 36px; height: 36px; border-radius: 50%; background: var(--gray-bg); display: flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 600; color: var(--text-dim); }
@@ -1855,6 +2145,13 @@ const READONLY_DASHBOARD_HTML = `<!doctype html><html lang="en"><head><meta char
     <div><div class="stat-v" id="stPeak">—</div>peak</div>
   </div>
 </div></div>
+<div class="report" id="report">
+  <div class="report-cell"><div class="report-label">Duration</div><div class="report-value" id="rpDuration">—</div></div>
+  <div class="report-cell"><div class="report-label">Peak attendance</div><div class="report-value" id="rpPeak">—</div></div>
+  <div class="report-cell"><div class="report-label">Questions</div><div class="report-value" id="rpMessages">0</div></div>
+  <div class="report-cell"><div class="report-label">Answered</div><div class="report-value" id="rpAnswered">0</div></div>
+  <div class="report-cell"><div class="report-label">Response rate</div><div class="report-value" id="rpRate">0%</div></div>
+</div>
 <div class="feed" id="feed"><div class="empty">loading meeting log…</div></div>
 <script>
 const MEETING_ID = __MEETING_ID__;
@@ -1879,9 +2176,21 @@ function tagInfo(d) {
 }
 async function load() {
   try {
-    const r = await fetch('/api/meeting/' + encodeURIComponent(MEETING_ID) + '?events=1');
+    const [r, rr] = await Promise.all([
+      fetch('/api/meeting/' + encodeURIComponent(MEETING_ID) + '?events=1'),
+      fetch('/api/meeting/' + encodeURIComponent(MEETING_ID) + '/report')
+    ]);
     if (!r.ok) { feed.innerHTML = '<div class="empty">meeting not found</div>'; return; }
     const j = await r.json();
+    if (rr.ok) {
+      const report = await rr.json();
+      const mins = report.duration_seconds == null ? '—' : Math.round(report.duration_seconds / 60) + ' min';
+      document.getElementById('rpDuration').textContent = mins;
+      document.getElementById('rpPeak').textContent = fmtCount(report.participants.peak);
+      document.getElementById('rpMessages').textContent = report.chat.messages;
+      document.getElementById('rpAnswered').textContent = report.chat.answered;
+      document.getElementById('rpRate').textContent = report.chat.response_rate + '%';
+    }
     document.getElementById('ttl').textContent = j.state.meeting_title || 'Meeting ' + j.state.meeting_id;
     document.getElementById('stEv').textContent = j.event_count;
     document.getElementById('stPeak').textContent = fmtCount(j.state.participants_peak);
