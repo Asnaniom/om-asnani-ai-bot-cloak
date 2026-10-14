@@ -27,7 +27,7 @@ class Settings(BaseSettings):
     # LLM — OpenRouter
     openrouter_api_key: str = ""
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
-    anthropic_model: str = "google/gemma-3-27b-it:free"
+    anthropic_model: str = "openrouter/free"
 
     # Identity
     bot_display_name: str = "Om Asnani AI"
@@ -64,11 +64,18 @@ class Settings(BaseSettings):
     answer_questions: bool = True
     answer_rate_limit_per_user_per_min: int = 2
 
+    webinar_profile_path: str = ""
+    webinar_profile_active: bool = False
+    webinar_learning_log: str = ""
+    # Actual start of playback for this rerun, supplied per join (ISO-8601).
+    webinar_playback_start_time: str = ""
+
     # RAG
     knowledge_dir: Path = Path("./knowledge")
     vector_store_path: Path = Path("./vector_store")
     embedding_model: str = "all-MiniLM-L6-v2"
     rag_top_k: int = 4
+    rag_backend: Literal["lexical", "faiss"] = "lexical"
 
     # Webinar-relative scheduled messages (loaded from YAML at startup)
     webinar_messages_path: Path = Path("./webinar_messages.yaml")

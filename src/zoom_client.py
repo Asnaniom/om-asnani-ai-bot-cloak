@@ -256,7 +256,14 @@ class BridgeClient(ZoomClient):
 
     async def send_chat(self, text: str, to: str = "everyone") -> None:
         r = await self._cmd.post("/send_chat", json={"text": text, "to": to})
-        r.raise_for_status()
+        if r.is_error:
+            try:
+                detail = r.json().get("error")
+            except Exception:
+                detail = None
+            raise RuntimeError(
+                detail or f"Zoom chat delivery failed with HTTP {r.status_code}"
+            )
 
     async def get_transcript(self, seconds: int = 180) -> str:
         try:

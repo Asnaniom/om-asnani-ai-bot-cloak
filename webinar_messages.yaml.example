@@ -1,79 +1,19 @@
-# Webinar-relative scheduled messages.
-#
-# Each entry fires once at the elapsed time from the webinar's T=0.
-# T=0 is resolved at orchestrator startup (in priority order):
-#   1. WEBINAR_START_TIME in .env (manual override; ISO-8601, e.g.
-#      "2026-05-09T19:00:00+05:30")
-#   2. Bridge /meeting-state — set when the host clicked Start (requires
-#      RTMS to be configured and the bridge + cloudflared to be up before
-#      the host starts the meeting)
-#   3. Zoom REST API meeting/webinar metadata (requires ZOOM_CLIENT_ID,
-#      ZOOM_CLIENT_SECRET, ZOOM_ACCOUNT_ID in .env)
-#   4. Bot startup time (fallback; logged as warning)
-#
-# Time format for `at`: "H:MM:SS" or "MM:SS" or "5m" / "90s" / "2h".
-#
-# Defaults:
-#   - to: "everyone"   (visible to all attendees)
-#   - catch_up: true   (if the bot starts AFTER this time has already passed,
-#                       the message fires immediately. Set false to skip
-#                       silently in that case.)
-#
-# Persistence: a small JSON file (./webinar_messages_state.json, gitignored)
-# tracks which messages have already fired per meeting_id, so a mid-meeting
-# orchestrator restart will NOT re-fire messages that already went out.
-#
-# Up to ~50 messages is fine. Order doesn't matter.
-
-# --- Examples (copy this file to webinar_messages.yaml and edit) ---
-
-# Each entry must have either `text` (chat message) OR `action` (host
-# action). Actions require the bot to be a co-host; see README "Co-host
-# setup". Available actions:
-#   - launch_poll            (needs `poll: "<title>"`)
-#   - end_poll               (needs `poll: "<title>"`)
-#   - share_poll_results     (needs `poll: "<title>"`)
-#   - disable_reactions      (no extra fields)
-#   - enable_reactions
-#   - lower_all_hands
-#   - mute_all
-
-# --- Chat messages ---
-
-- at: "0:05:00"
-  text: "Welcome everyone! I'm Om's AI co-host — drop your questions in chat anytime and I'll help in real time."
-
-- at: "0:30:00"
-  text: "Quick reminder — feel free to ask any AI questions, I'm here to help while Om presents."
-
-- at: "1:00:00"
-  text: "We're an hour in. Save your big questions for the Q&A section coming up."
-
-- at: "2:50:00"
-  text: "We're wrapping in ~10 minutes. Last call for questions."
-  catch_up: false   # don't fire late if the bot was offline at this point
-
-# --- Polls (must be pre-created in Zoom Web Portal) ---
-
-- at: "0:25:00"
-  action: launch_poll
-  poll: "Which AI tool do you use most?"
-
-- at: "0:30:00"
-  action: end_poll
-  poll: "Which AI tool do you use most?"
-
-- at: "0:31:00"
-  action: share_poll_results
-  poll: "Which AI tool do you use most?"
-
-# --- Host actions ---
-
-- at: "0:45:00"
-  action: lower_all_hands
+- at: "15m"
+  text: "Drop your questions in chat — the AI co-host is monitoring them."
+  to: "everyone"
+  catch_up: false
 
 - at: "1:30:00"
-  action: disable_reactions   # turn off attendee reactions during demo
+  action: "launch_poll"
+  poll: "CSAT"
+  catch_up: false
 
-- at: "2:00:00"
-  action: enable_reactions    # turn back on for Q&A
+- at: "1:32:00"
+  action: "end_poll"
+  poll: "CSAT"
+  catch_up: false
+
+- at: "1:32:10"
+  action: "share_poll_results"
+  poll: "CSAT"
+  catch_up: false
