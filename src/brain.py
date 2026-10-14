@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import pickle
+import re
 from pathlib import Path
 from typing import List, Optional
 
@@ -168,20 +169,19 @@ def _strip_reasoning_leaks(text: str) -> str:
     return "\n".join(lines).strip()
 
 
-# Free models tried in order — first one that isn't rate-limited wins
-FREE_MODEL_FALLBACKS = [
-    # Paid Anthropic primary tier — fast, reliable, no 429 on credits
-    "anthropic/claude-haiku-4.5",
-    "anthropic/claude-3.5-haiku",
-    # Free fallbacks if credits are out
-    "meta-llama/llama-3.3-70b-instruct:free",
-    "google/gemma-4-31b-it:free",
-    "google/gemma-4-26b-a4b-it:free",
-]
+# The free router selects available free models. Never fall back to a paid ID.
+FREE_MODEL_FALLBACKS = ["openrouter/free"]
+
+
+def free_model_candidates(primary: str) -> list[str]:
+    if primary != "openrouter/free" and (primary.startswith("openrouter/") or not primary.endswith(":free")):
+        raise ValueError("Free models only: choose openrouter/free or a :free model ID")
+    return list(dict.fromkeys([primary, *FREE_MODEL_FALLBACKS]))
 
 
 class ClaudeClient:
     def __init__(self) -> None:
+        free_model_candidates(settings.anthropic_model)
         from openai import AsyncOpenAI
 
         self.client = AsyncOpenAI(
@@ -225,24 +225,27 @@ class ClaudeClient:
                 "topic scope, reply with text; otherwise emit SKIP_REPLY."
             )
 
-        models = [self.primary] + [m for m in FREE_MODEL_FALLBACKS if m != self.primary]
+        models = free_model_candidates(self.primary)
         last_err: Exception = RuntimeError("no models available")
         for model in models:
             try:
                 resp = await self.client.chat.completions.create(
                     model=model,
-                    max_tokens=80,
+                    max_tokens=256,
+                    extra_body={"reasoning": {"enabled": False}, "provider": {"sort": "latency", "max_price": {"prompt": 0, "completion": 0}}},
                     messages=[{"role": "user", "content": prompt}],
                 )
                 if model != self.primary:
                     log.warning("used fallback model %s", model)
                 content = (resp.choices[0].message.content or "").strip()
                 content = _strip_reasoning_leaks(content)
-                # Skip-token sentinel: if the LLM decided this question
-                # can't be answered confidently, return empty so the
-                # caller drops the reply instead of sending it.
-                if "SKIP_REPLY" in content.upper() and len(content) < 60:
-                    log.info("brain: SKIP_REPLY emitted, dropping reply")
+                # Free models sometimes shorten the requested SKIP_REPLY
+                # control token to "Skip.". Treat only exact control-token
+                # variants as a skip; do not suppress normal answers that
+                # happen to contain the word "skip".
+                skip_token = re.sub(r"[^a-z]+", "_", content.casefold()).strip("_")
+                if skip_token in {"skip", "skip_reply"}:
+                    log.info("brain: skip sentinel emitted (%r), dropping reply", content)
                     return ""
                 content = _strip_dashes(content)
                 return content
@@ -277,7 +280,7 @@ class RAGRetriever:
         idx_file = store / "index.faiss"
         meta_file = store / "chunks.pkl"
 
-        if not idx_file.exists() or not meta_file.exists():
+        if not meta_file.exists():
             log.warning(
                 "Vector store not built yet. Run scripts/ingest_knowledge.py. "
                 "Bot will operate without RAG context."
@@ -285,12 +288,18 @@ class RAGRetriever:
             return
 
         try:
+            with open(meta_file, "rb") as f:
+                self.chunks = pickle.load(f)
+            if settings.rag_backend == "lexical":
+                log.info("lexical rag loaded", extra={"chunks": len(self.chunks)})
+                return
+            if not idx_file.exists():
+                log.warning("FAISS index missing; run scripts/ingest_knowledge.py")
+                return
             import faiss
             from sentence_transformers import SentenceTransformer
 
             self.index = faiss.read_index(str(idx_file))
-            with open(meta_file, "rb") as f:
-                self.chunks = pickle.load(f)
             self.embedder = SentenceTransformer(settings.embedding_model)
             log.info("rag loaded", extra={"chunks": len(self.chunks)})
         except Exception as e:
@@ -298,10 +307,27 @@ class RAGRetriever:
 
     def retrieve(self, query: str, top_k: Optional[int] = None) -> str:
         """Returns a single string of formatted context, or empty string."""
+        k = top_k or settings.rag_top_k
+        if settings.rag_backend == "lexical":
+            query_terms = set(re.findall(r"[a-z0-9]{2,}", query.casefold()))
+            stop = {"the", "and", "for", "that", "this", "with", "what", "how", "why", "can", "does", "are", "you", "from", "have", "will"}
+            query_terms -= stop
+            if not query_terms:
+                return ""
+            scored = []
+            for chunk in self.chunks:
+                terms = set(re.findall(r"[a-z0-9]{2,}", str(chunk.get("text", "")).casefold()))
+                overlap = query_terms & terms
+                if not overlap:
+                    continue
+                score = len(overlap) / max(1, len(query_terms))
+                scored.append((score, chunk))
+            scored.sort(key=lambda item: item[0], reverse=True)
+            results = [f"From {chunk['source']}:\n{chunk['text']}" for score, chunk in scored[:k] if score >= 0.2]
+            return "\n\n---\n\n".join(results)
+
         if self.index is None or self.embedder is None:
             return ""
-
-        k = top_k or settings.rag_top_k
         import numpy as np
 
         q_vec = self.embedder.encode([query], normalize_embeddings=True)

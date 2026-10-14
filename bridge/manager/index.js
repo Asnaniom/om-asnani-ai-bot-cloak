@@ -90,6 +90,10 @@ app.use((req, res, next) => {
   next();
 });
 
+const {registerProfiles} = require('./profiles');
+const profileStore = registerProfiles(app,{dataDir:DATA_DIR,getToken:getS2SAccessToken,getLiveEvent:findLiveEvent});
+app.use('/profile-assets', express.static(path.join(__dirname,'public')));
+
 // ---- Discovery helpers --------------------------------------------------
 
 function readJsonSafe(fp) {
@@ -350,7 +354,7 @@ async function notifyRuntimeSiblingAdd(origin) {
   }
 }
 
-function spawnPair(meeting_id, tk) {
+function spawnPair(meeting_id, tk, profileEnv = {}) {
   const engine = readEngine(DATA_DIR, process.env.BOT_BROWSER_ENGINE);
   const port = nextFreePort();
   if (!port) throw new Error('no free ports');
@@ -389,6 +393,7 @@ function spawnPair(meeting_id, tk) {
     BRIDGE_URL: `http://127.0.0.1:${port}`,
     BOT_BROWSER_ENGINE: engine,
     MEETING_ID: meeting_id,
+    ...profileEnv,
     WEBINAR_STATE_PATH: path.join(MEETINGS_DIR, meeting_id, 'scheduled_messages_state.json'),
     MEETING_WEBINAR_TOKEN: tk,
   };
@@ -831,7 +836,11 @@ app.get('/api/meeting/:id', (req, res) => {
 });
 
 app.post('/api/spawn', async (req, res) => {
-  const { url } = req.body || {};
+  const { url, profile_id, title, scheduled_start_time, playback_start_time } = req.body || {};
+  try { profileStore.select(profile_id); } catch(e) { return res.status(400).json({error:e.message}); }
+  if (playback_start_time && (typeof playback_start_time !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?(?:Z|[+-]\d\d:\d\d)$/.test(playback_start_time) || !Number.isFinite(Date.parse(playback_start_time)))) {
+    return res.status(400).json({error:'Playback start must be an ISO date and time with a timezone'});
+  }
   if (!url) return res.status(400).json({ error: 'url required' });
   const { meeting_id, tk } = await parseZoomUrl(url);
   if (!meeting_id) {
@@ -857,7 +866,10 @@ app.post('/api/spawn', async (req, res) => {
     children.delete(meeting_id);
   }
   try {
-    const info = spawnPair(meeting_id, tk);
+    const live = profile_id === 'new' ? await findLiveEvent(meeting_id).catch(()=>null) : null;
+    const profileEnv = profileStore.prepare(meeting_id, profile_id, title);
+    const info = spawnPair(meeting_id, tk, {...profileEnv, WEBINAR_PLAYBACK_START_TIME: playback_start_time || ''});
+    if (profile_id === 'new') profileStore.queue(meeting_id, title || live?.topic, live?.start_time, live?.uuid, scheduled_start_time);
     res.json({
       ok: true,
       meeting_id,
@@ -875,6 +887,24 @@ app.post('/api/stop/:id', (req, res) => {
   if (!ok) return res.status(404).json({ error: 'no running process for this meeting' });
   res.json({ ok: true });
 });
+
+async function findLiveEvent(id) {
+  const token = await getS2SAccessToken();
+  if (!token) return null;
+  for (const kind of ['webinars', 'meetings']) {
+    let cursor = '';
+    do {
+      const url = 'https://api.zoom.us/v2/metrics/' + kind + '?type=live&page_size=100&next_page_token=' + encodeURIComponent(cursor);
+      const response = await fetch(url, {headers:{Authorization:'Bearer ' + token}, signal:AbortSignal.timeout(10000)});
+      if (!response.ok) break;
+      const page = await response.json();
+      const found = (page[kind] || []).find(event => String(event.id) === String(id));
+      if (found) return found;
+      cursor = page.next_page_token || '';
+    } while (cursor);
+  }
+  return null;
+}
 
 // ---- CSAT poll config + results -----------------------------------------
 // Configures the bridge's CSAT scheduler by writing csat_config.json into
@@ -1050,7 +1080,7 @@ setInterval(async () => {
 app.get('/', (req, res) => {
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-  res.end(DIRECTORY_HTML);
+  res.end(DIRECTORY_HTML.replace('<!-- PROFILE_PANEL -->',fs.readFileSync(path.join(__dirname,'public/profiles.html'),'utf8')).replace('/* PROFILE_SCRIPT */',fs.readFileSync(path.join(__dirname,'public/profiles.js'),'utf8')));
 });
 
 // ---- Ended-meeting read-only dashboard -----------------------------------
@@ -1088,6 +1118,7 @@ process.on('SIGTERM', shutdown);
 
 const DIRECTORY_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Om Asnani AI · CloakBrowser</title>
 <link rel="preconnect" href="https://rsms.me/"><link rel="stylesheet" href="https://rsms.me/inter/inter.css">
+<link rel="stylesheet" href="/profile-assets/profiles.css">
 <style>
   :root {
     --bg: #0a0d12; --bg-elev: #11151c; --bg-card: #161b24;
@@ -1265,6 +1296,8 @@ const DIRECTORY_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-
   <form class="add-form" id="addForm" onsubmit="return false">
     <label>+ Add meeting:</label>
     <input type="text" id="urlInput" placeholder="paste Zoom meeting URL or just the ID (e.g. https://zoom.us/j/89168839177 or 89168839177)">
+    <select id="manualProfile" aria-label="Webinar profile for pasted meeting"><option value="">Select webinar profile…</option></select>
+    <input id="playbackStartTime" type="text" aria-label="Actual recording playback start, ISO date and time with timezone" placeholder="Playback start, e.g. 2026-09-19T10:00:00+05:30">
     <button id="addBtn" type="submit">Join</button>
     <div class="form-hint">The bot fetches a panelist join token automatically via your S2S OAuth app — no need for <code>?tk=…</code> in the URL. Works for <b>webinars on your Zoom account</b>; regular meetings without panelists aren't supported.</div>
     <div class="status" id="addStatus"></div>
@@ -1274,8 +1307,10 @@ const DIRECTORY_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-
     <button class="tab" data-tab="upcoming" id="tabUpcoming">Upcoming <span class="tab-count" id="cntUpcoming">0</span></button>
     <button class="tab active" data-tab="live" id="tabLive">Live <span class="tab-count live" id="cntLive">0</span></button>
     <button class="tab" data-tab="past" id="tabPast">Past <span class="tab-count" id="cntPast">0</span></button>
+    <button class="tab" data-tab="profiles" id="tabProfiles">Webinar Profile</button>
   </nav>
 
+  <!-- PROFILE_PANEL -->
   <section class="tab-panel" id="panelUpcoming" hidden>
     <div class="upcoming-head">
       <div>
@@ -1552,7 +1587,7 @@ addForm.addEventListener('submit', async () => {
     const r = await fetch('/api/spawn', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url }),
+      body: JSON.stringify({ url, profile_id: document.getElementById('manualProfile').value, playback_start_time: document.getElementById('playbackStartTime').value.trim() }),
     });
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || 'spawn failed');
@@ -1627,7 +1662,7 @@ async function addUpcomingToBot(event, btn) {
     const r = await fetch('/api/spawn', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: event.join_url || ('https://zoom.us/j/' + event.id) }),
+      body: JSON.stringify({ url: event.join_url || ('https://zoom.us/j/' + event.id), profile_id: profileChoice(event), title: event.topic, scheduled_start_time: event.start_time, playback_start_time: btn.closest('.upcoming-row').querySelector('[data-playback-start]')?.value.trim() || '' }),
     });
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || 'spawn failed');
@@ -1727,7 +1762,8 @@ function renderUpcoming(data) {
       </div>
       \${regCell}
       \${partCell}
-      <div>
+      <div class="upcoming-actions">
+        \${profileControl(e)}
         <button class="add-btn \${isLive ? 'active' : ''}" \${isLive ? 'disabled' : ''}>\${isLive ? '✓ Bot joining' : 'Add to bot'}</button>
       </div>
     </div>\`;
@@ -1739,6 +1775,7 @@ function renderUpcoming(data) {
     if (btn.disabled) return;
     btn.onclick = () => addUpcomingToBot(filtered[idx], btn);
   });
+  bindProfileChoices(filtered);
 }
 
 async function refreshUpcoming() {
@@ -1773,6 +1810,7 @@ upcomingWindow.addEventListener('change', refreshUpcoming);
 refreshUpcoming();
 // While fetching, poll every 5s; otherwise every 30s
 setInterval(refreshUpcoming, 15000);
+/* PROFILE_SCRIPT */
 </script></body></html>`;
 
 const READONLY_DASHBOARD_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Ended meeting · Om Asnani AI</title>

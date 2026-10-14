@@ -1,0 +1,27 @@
+<section class="tab-panel" id="panelProfiles" hidden>
+ <div id="profileBrowse">
+  <div class="upcoming-head"><div><h2 class="upcoming-title">Webinar Profiles</h2><p class="upcoming-meta" id="profileCount">Loading profiles…</p></div><button id="newProfile" type="button">Create Profile</button></div>
+  <div id="profileList" class="upcoming-list" aria-live="polite"></div>
+  <p id="profileListStatus" role="status"></p>
+  <div id="profileImports" aria-live="polite"></div>
+ </div>
+ <form id="profileForm" class="profile-editor" hidden>
+  <button type="button" id="backToProfiles">← Back to profiles</button>
+  <h3 id="profileEditorTitle">Create webinar profile</h3>
+  <label>Workshop type / profile name<input id="profileName" required maxlength="160" placeholder="Claude Workshop"></label>
+  <section class="profile-section" aria-labelledby="profileKnowledgeHeading"><h3 id="profileKnowledgeHeading">Session Knowledge</h3>
+  <label>Add transcript or notes<input id="profileSessionFiles" type="file" multiple accept=".txt,.md,.vtt,.srt,.pdf"></label>
+  <label><span id="profileKnowledgeLabel">Session transcript and notes</span><textarea id="profileKnowledge" rows="9" placeholder="Paste a representative workshop transcript or notes"></textarea></label>
+  <p id="profileKnowledgeHint"></p>
+  <p id="profileCleanupSummary"></p></section>
+  <section class="profile-section" aria-labelledby="profileQaHeading"><h3 id="profileQaHeading">Questions &amp; Answers</h3>
+  <label>Add chat export<input id="profileChatFiles" type="file" multiple accept=".txt,.md,.vtt,.srt,.pdf"></label>
+  <p>Review an observed question and add its answer, or approve an answer generated during an earlier run.</p>
+  <div id="profileQaList"><div id="profileChatReview" aria-live="polite"></div><div id="profileFaqs"></div><div id="profileLearnedAnswers" aria-live="polite"></div></div>
+  <button type="button" id="addProfileFaq">Add question &amp; answer</button><p id="profileLearningStatus" role="status"></p></section>
+  <section class="profile-section" aria-labelledby="profileActionsHeading"><h3 id="profileActionsHeading">Automated Actions</h3>
+  <p>Set each action’s time and enable it when ready. Recording actions count from actual playback start.</p>
+  <div id="profileActions"></div><button type="button" id="addProfileAction">Add Action</button></section>
+  <button type="submit" id="saveProfile">Save webinar profile</button><p id="profileStatus" role="status"></p>
+ </form>
+</section>

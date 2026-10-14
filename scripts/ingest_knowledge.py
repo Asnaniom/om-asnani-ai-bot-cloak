@@ -70,6 +70,15 @@ def main() -> int:
         text = f.read_text(encoding="utf-8", errors="replace")
         all_chunks.extend(chunk_text(text, str(rel)))
 
+    store_dir.mkdir(parents=True, exist_ok=True)
+    with open(store_dir / "chunks.pkl", "wb") as fh:
+        pickle.dump(all_chunks, fh)
+
+    if settings.rag_backend == "lexical":
+        print(f"\n✓ Lexical knowledge store written to {store_dir}/chunks.pkl")
+        print(f"  {len(all_chunks)} chunks; no embedding model required")
+        return 0
+
     print(f"Built {len(all_chunks)} chunks. Loading embedding model...")
 
     import faiss
@@ -89,10 +98,7 @@ def main() -> int:
     index = faiss.IndexFlatL2(dim)
     index.add(vecs)
 
-    store_dir.mkdir(parents=True, exist_ok=True)
     faiss.write_index(index, str(store_dir / "index.faiss"))
-    with open(store_dir / "chunks.pkl", "wb") as fh:
-        pickle.dump(all_chunks, fh)
 
     print(f"\n✓ Vector store written to {store_dir}/")
     print(f"  {len(all_chunks)} chunks, dim={dim}")
