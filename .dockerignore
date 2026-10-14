@@ -1,0 +1,9 @@
+.venv
+__pycache__
+bridge/data
+bridge/build
+bridge/node-bridge/node_modules
+bridge/manager/node_modules
+vector_store
+.env
+*.pyc

@@ -1,0 +1,22 @@
+services:
+  manager:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - MANAGER_PORT=8000
+      - MANAGER_HOST=0.0.0.0
+      - BRIDGE_HOST=0.0.0.0
+      - ZOOM_BACKEND=bridge
+      - BRIDGE_DATA_DIR=/app/bridge/data
+    ports:
+      - "8000:8000"
+      - "8765-8800:8765-8800"
+    restart: unless-stopped
+    volumes:
+      - ./bridge/data:/app/bridge/data
+      - ./knowledge:/app/knowledge:ro
+      - ./vector_store:/app/vector_store:ro

@@ -1,0 +1,5 @@
+{
+  "name": "om-asnani-cloak-bridge",
+  "private": true,
+  "scripts": {"start": "node index.js", "test": "node --test test_admission.cjs"}
+}

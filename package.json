@@ -1,0 +1,22 @@
+{
+  "name": "om-asnani-ai-bot-cloak",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node start-dashboard.cjs",
+    "setup": "bash scripts/setup-cloak.sh",
+    "browser:install": "node scripts/install-browser.mjs",
+    "test": "node --test tests/*.test.cjs bridge/node-bridge/test_admission.cjs",
+    "check:llm": ".venv/bin/python scripts/check-llm.py"
+  },
+  "dependencies": {
+    "cloakbrowser": "0.5.10",
+    "playwright-core": "1.63.0",
+    "dotenv": "17.4.2",
+    "express": "5.2.1",
+    "ws": "8.20.0"
+  }
+}

@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+vector_store/
+webinar_messages.yaml
+webinar_messages_state.json
+
+# C++ / CMake
+bridge/build/
+bridge/zoomsdk/
+bridge/src/httplib.h     # downloaded, not vendored
+
+# Runtime data — per-meeting events.jsonl, state.json, child-process logs
+bridge/data/
+
+# Manager's node_modules symlink (points at node-bridge's vendored copy
+# via an absolute path; created on-demand locally)
+bridge/manager/node_modules
+
+# Editor
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Claude Code (keep CLAUDE.md, ignore session state)
+.claude/
+
+# CloakBrowser local runtime and secrets
+node_modules/
+profiles/
+browser-cache/
+.env.*
+!.env.example
+.local/
