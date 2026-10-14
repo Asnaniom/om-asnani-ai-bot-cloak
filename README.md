@@ -27,6 +27,12 @@ No webinar is automatically joined on dashboard startup. This branch restores th
 
 This branch defaults to dashboard port 8011, bridge ports 8900–8920, visible CloakBrowser windows, its own browser cache, its own per-webinar profiles and its own `bridge/data`. Do not run two managers against the same directory. Separate webinar profiles support independent workers; six live admissions remain an acceptance test.
 
+### Webinar Profiles
+
+Open the **Webinar Profile** tab to create a reusable profile for a workshop type. Add reviewed FAQ answers, optional reference text, and actions with times measured from the actual webinar start. TXT, Markdown, VTT, SRT, and text-based PDF uploads are supported. An exact FAQ question returns its reviewed answer without an LLM call; a short explicit definition in the knowledge may also be returned directly. Other retrieved passages provide context to the configured LLM fallback. Profiles are copied into each bot run so later edits do not change an active bot.
+
+On **Upcoming**, select a profile before **Add to bot**, or explicitly select **New webinar / no profile** for a first session. New webinars answer via the configured LLM while Zoom transcript import waits for the actual first occurrence, its cloud recording, and a completed Zoom audio transcript. The importer requires the live occurrence UUID and matching recording; it will never use a later repeat. If automatic import cannot run, the import status shows the error and you can upload a transcript manually. Automatic import requires Zoom cloud recording transcript access, including the appropriate `cloud_recording:read:list_recording_files` scope. This Zoom permission and a successful live import have not yet been verified on this account.
+
 ## Install on another Mac
 
 Use Node 22+ and Python 3.13. Run `npm run setup`, configure `.env`, then `npm start`. Setup installs the exact Node lockfile and Python dependency snapshot, and downloads the browser using CloakBrowser's installer. The installed dependencies and browser on this Mac are independent copies, not links to the old project.
@@ -49,3 +55,11 @@ The original Python behavior is unchanged. The retained implementation and docum
 Never commit `.env`, profiles, browser binaries, vector stores or runtime meeting data. The original repository had vendored node_modules; this branch removes them from tracking and uses the root lockfile.
 
 [AI SDK decision](docs/AI-SDK-DECISION.md) · [Original product README](docs/ORIGINAL_README.md)
+
+## Free models only
+
+The default is `ANTHROPIC_MODEL=openrouter/free`. Paid fallback models have been removed. Paid model IDs and other OpenRouter routers are rejected before a request is made. Specific `:free` model variants may fall back only to `openrouter/free`. If free providers are unavailable, the bot does not switch to a paid model. Restart the dashboard and rejoin any running bots after changing credentials.
+
+Free-model requests prefer low-latency providers (`provider.sort=latency`) and cap prompt/completion prices at zero. This is a routing preference, not a response-time guarantee or a benchmark of every free model.
+
+Normal chat replies retain the original 3–4 second delay; force-answer skips it. The observed 1.73-second result measures one LLM call, not the total Zoom response time.

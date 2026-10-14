@@ -26,6 +26,10 @@ function readiness(root, env = process.env) {
     answersEnabled: enabled('ANSWER_QUESTIONS'),
     greetingsEnabled: enabled('GREET_NEW_ATTENDEES'),
     scheduledMessagesConfigured: fs.existsSync(path.resolve(root, env.WEBINAR_MESSAGES_PATH || 'webinar_messages.yaml')),
+    ragConfigured: fs.existsSync(path.resolve(root, env.VECTOR_STORE_PATH || 'vector_store/chunks.pkl')) &&
+      ((env.RAG_BACKEND || 'lexical') === 'lexical' || fs.existsSync(path.resolve(root, env.VECTOR_STORE_PATH || 'vector_store/index.faiss'))),
+    slackConfigured: Boolean(env.SLACK_WEBHOOK_URL?.trim()),
+    rtmsConfigured: Boolean(env.ZOOM_CLIENT_ID?.trim() && env.ZOOM_CLIENT_SECRET?.trim() && env.ZOOM_WEBHOOK_SECRET_TOKEN?.trim()),
   };
 }
 module.exports = {configure, readiness};

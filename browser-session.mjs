@@ -24,6 +24,7 @@ export async function openSession({engine = 'cloak', profileId, headless = true}
       const {launchPersistentContext} = await import('cloakbrowser');
       context = await launchPersistentContext({
         userDataDir: profile, headless, humanize: false,
+        timeout: 15000,
         args: [`--fingerprint=${createHash('sha256').update(profileId).digest().readUInt32BE(0)}`],
         contextOptions: {permissions: []},
       });

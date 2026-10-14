@@ -1,0 +1,23 @@
+# Render @RUN_USER@, @APP_ROOT@ and @NODE_BIN@ before installation.
+[Unit]
+Description=Cloak Zoom dashboard (local SSH tunnel only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@RUN_USER@
+WorkingDirectory=@APP_ROOT@
+Environment=MANAGER_HOST=127.0.0.1
+Environment=MANAGER_PORT=8011
+Environment=BOT_HEADLESS=false
+ExecStart=/usr/bin/xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" @NODE_BIN@ @APP_ROOT@/start-dashboard.cjs
+Restart=on-failure
+RestartSec=10
+KillMode=control-group
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
