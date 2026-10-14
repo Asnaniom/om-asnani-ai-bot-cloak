@@ -28,6 +28,7 @@ const { verifyWebhookSignature, buildUrlValidationResponse } = require('../node-
 const { SlackLifecycleReporter, buildMeetingReport, readEvents } = require('./reporting');
 const { createZoomReports } = require('./zoom-reports');
 const { createPastEvents } = require('./past-events');
+const { buildAvailability } = require('./account-availability');
 const {current: currentBrowserPreflight} = require('../../scripts/browser-preflight.cjs');
 
 const REPO_ROOT = path.resolve(__dirname, '../..');
@@ -862,6 +863,10 @@ async function fetchUpcomingMeetings() {
 app.get('/api/upcoming-meetings', (req, res) => {
   res.json(upcomingState);
 });
+app.get('/api/account-availability', (req, res) => {
+  try { res.json(buildAvailability(upcomingState, req.query)); }
+  catch (error) { res.status(400).json({error:error.message}); }
+});
 app.post('/api/upcoming-meetings/refresh', (req, res) => {
   if (upcomingState.fetching) {
     return res.status(409).json({ ok: false, reason: 'already fetching; try again when current run completes' });
@@ -1487,6 +1492,21 @@ const DIRECTORY_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-
   .upcoming-actions .add-btn { white-space: nowrap; }
   .upcoming-join-error { grid-column:2 / -1;color:var(--red);font-size:11px;line-height:1.4; }
   .upcoming-empty { padding: 36px; text-align: center; color: var(--text-mute); font-size: 13px; }
+  .availability-controls { display:flex;gap:8px;align-items:center;flex-wrap:wrap; }
+  .availability-controls select,.availability-controls button { background:var(--bg-card);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;font:12px 'Inter',sans-serif; }
+  .availability-controls button { cursor:pointer; }
+  .availability-account { margin-bottom:12px;background:var(--bg-card);border:1px solid var(--border);border-radius:10px;overflow:hidden; }
+  .availability-account-head { display:grid;grid-template-columns:minmax(180px,1fr) 160px 210px;gap:12px;padding:13px 16px;border-bottom:1px solid var(--border);align-items:center; }
+  .availability-name { font-size:13px;font-weight:600;line-height:1.35; }
+  .availability-email,.availability-detail { font-size:11px;color:var(--text-mute);margin-top:2px; }
+  .availability-type { font-size:12px;color:var(--text-dim); }
+  .availability-slots { display:flex;flex-direction:column; }
+  .availability-slot { display:grid;grid-template-columns:130px 1fr 100px;gap:12px;padding:10px 16px;border-top:1px solid var(--border);font-size:12px;align-items:center; }
+  .availability-slot:first-child { border-top:0; }
+  .availability-slot-date { color:var(--text-dim);font-weight:500; }
+  .availability-slot-time { color:var(--green);font-variant-numeric:tabular-nums;font-weight:600; }
+  .availability-slot-duration { color:var(--text-mute);text-align:right; }
+  .availability-warning { padding:13px 16px;color:var(--amber);font-size:12px;line-height:1.45; }
   .grid-section-title { font-size: 18px; font-weight: 600; letter-spacing: -0.01em; margin: 0 0 14px; }
 
   /* Tabs */
@@ -1540,6 +1560,7 @@ const DIRECTORY_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-
     <button class="tab" data-tab="upcoming" id="tabUpcoming">Upcoming <span class="tab-count" id="cntUpcoming">0</span></button>
     <button class="tab active" data-tab="live" id="tabLive">Live <span class="tab-count live" id="cntLive">0</span></button>
     <button class="tab" data-tab="past" id="tabPast">Past <span class="tab-count" id="cntPast">0</span></button>
+    <button class="tab" data-tab="availability" id="tabAvailability">Free Slots</button>
     <button class="tab" data-tab="profiles" id="tabProfiles">Webinar Profile</button>
   </nav>
 
@@ -1559,6 +1580,12 @@ const DIRECTORY_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-
       </div>
     </div>
     <div id="upcomingTable"></div>
+  </section>
+
+  <section class="tab-panel" id="panelAvailability" hidden>
+    <div class="upcoming-head"><div><h2 class="upcoming-title">Free Slots</h2><div class="upcoming-meta" id="availabilityMeta">Loading Zoom account availability…</div></div><div class="availability-controls"><label for="availabilityHours" class="upcoming-meta">Hours</label><select id="availabilityHours" aria-label="Hours to check"><option value="00:00|24:00" selected>Full day</option><option value="09:00|21:00">9:00 AM–9:00 PM IST</option></select><button id="availabilityRefresh" type="button">↻ Refresh</button></div></div>
+    <div id="availabilityCoverage" class="past-coverage" role="status"></div>
+    <div id="availabilityList" aria-live="polite"></div>
   </section>
 
   <section class="tab-panel" id="panelLive">
@@ -2097,7 +2124,7 @@ refreshUpcoming();
 // While fetching, poll every 5s; otherwise every 30s
 setInterval(refreshUpcoming, 15000);
 /* PROFILE_SCRIPT */
-</script><script src="/profile-assets/past.js" defer></script></body></html>`;
+</script><script src="/profile-assets/past.js" defer></script><script src="/profile-assets/free-slots.js" defer></script></body></html>`;
 
 const READONLY_DASHBOARD_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Ended meeting · Om Asnani AI</title>
 <link rel="preconnect" href="https://rsms.me/"><link rel="stylesheet" href="https://rsms.me/inter/inter.css">
