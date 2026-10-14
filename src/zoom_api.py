@@ -20,7 +20,7 @@ import asyncio
 import base64
 import logging
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Dict, Optional
 
 import httpx
 
@@ -93,6 +93,53 @@ class ZoomAPI:
     async def get_webinar(self, webinar_id: str) -> Optional[dict]:
         """GET /v2/webinars/{webinarId} — returns the webinar JSON or None."""
         return await self._get(f"/webinars/{webinar_id}")
+
+    async def get_live_privileged_participants(
+        self, meeting_id: str
+    ) -> Optional[Dict[str, str]]:
+        """Return current host/co-host/panelist names mapped to their roles.
+
+        The browser bridge's chat events do not contain a participant role, so
+        slash-command authorization must be resolved against Zoom's live
+        dashboard participant data. Webinars are tried first, then meetings.
+
+        ``None`` means Zoom could not provide role data. An empty dict is a
+        successful lookup with no currently privileged participants.
+        """
+        if not meeting_id:
+            return None
+
+        privileged_roles = {"host", "cohost", "co-host", "panelist"}
+        for kind in ("webinars", "meetings"):
+            path = f"/metrics/{kind}/{meeting_id}/participants?page_size=300&type=live"
+            data = await self._get(path)
+            if data is None:
+                continue
+
+            privileged: Dict[str, str] = {}
+            while data is not None:
+                for participant in data.get("participants", []) or []:
+                    if not isinstance(participant, dict):
+                        continue
+                    role = str(participant.get("role") or "").strip().lower()
+                    name = str(participant.get("user_name") or "").strip()
+                    # The dashboard response can retain earlier join records.
+                    # A leave_time marks that particular record as no longer
+                    # current, even when its status field still says in_meeting.
+                    if name and role in privileged_roles and not participant.get("leave_time"):
+                        privileged[name] = role
+
+                next_token = str(data.get("next_page_token") or "").strip()
+                if not next_token:
+                    break
+                data = await self._get(
+                    f"/metrics/{kind}/{meeting_id}/participants"
+                    f"?page_size=300&type=live&next_page_token={next_token}"
+                )
+
+            return privileged
+
+        return None
 
     async def _get(self, path: str) -> Optional[dict]:
         token = await self._get_access_token()
@@ -215,4 +262,26 @@ class ZoomAPI:
                 return datetime.fromisoformat(iso).astimezone(timezone.utc)
             except Exception as e:
                 log.warning("Zoom start_time parse failed for %r: %s", iso, e)
+        return None
+
+    async def get_actual_start_time(self, meeting_id: str) -> Optional[datetime]:
+        """Dashboard live metrics report the actual start, not scheduled metadata."""
+        for kind in ("webinars", "meetings"):
+            cursor = ""
+            data = None
+            for _ in range(20):
+                from urllib.parse import quote
+                page = await self._get(f"/metrics/{kind}?type=live&page_size=100&next_page_token={quote(cursor)}")
+                if not page:
+                    break
+                data = next((item for item in page.get(kind, []) if str(item.get("id")) == str(meeting_id)), None)
+                cursor = page.get("next_page_token", "")
+                if data or not cursor:
+                    break
+            if data and data.get("start_time"):
+                try:
+                    dt = datetime.fromisoformat(data["start_time"].replace("Z", "+00:00"))
+                    return dt.replace(tzinfo=dt.tzinfo or timezone.utc)
+                except (ValueError, TypeError):
+                    pass
         return None

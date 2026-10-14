@@ -123,6 +123,7 @@ async function gracefulShutdown(signal) {
         bridge_url: `http://127.0.0.1:${port}`,
         status: 'ended',
         joined_at: joinedAt,
+        admitted_at: admittedAt,
         ended_at: Date.now(),
         last_seen_at: Date.now(),
         participants_current: currentParticipants,
@@ -145,7 +146,7 @@ process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ verify: (req, _res, buf) => { req.rawBody = Buffer.from(buf); } }));
 
 // Permissive CORS for the directory page. Each bridge runs on its own
 // localhost port (8765, 8766, …) and the directory cross-polls /info on
@@ -209,6 +210,7 @@ const EVENT_LOG_MAX = 5000;
 let botDisplayName = process.env.BOT_DISPLAY_NAME || '';
 let meetingTitle = '';
 let joinedAt = null;
+let admittedAt = null;
 let joinState = 'idle'; // idle | joining | joined | failed
 let joinError = null;
 
@@ -325,6 +327,7 @@ async function snapshotState() {
     join_state: joinState,
     join_error: joinError,
     joined_at: joinedAt,
+    admitted_at: admittedAt,
     ended_at: page ? null : (joinedAt ? Date.now() : null),
     last_seen_at: Date.now(),
     participants_current: currentParticipants,
@@ -1751,7 +1754,9 @@ app.post('/zoom-webhook', (req, res) => {
 
   const event = req.body && req.body.event;
   const payload = (req.body && req.body.payload) || {};
-  const obj = payload.object || {};
+  // RTMS webhook samples put fields directly under payload; some older
+  // variants nest them under payload.object. Support both.
+  const obj = payload.object && Object.keys(payload.object).length ? payload.object : payload;
 
   // 1. URL validation challenge — Zoom sends this when you save the webhook
   if (event === 'endpoint.url_validation') {
@@ -1761,8 +1766,9 @@ app.post('/zoom-webhook', (req, res) => {
   }
 
   // 2. Meeting started streaming
-  if (event === 'meeting.rtms_started') {
-    const meetingUuid = obj.meeting_uuid;
+  if (event === 'meeting.rtms_started' || event === 'webinar.rtms_started') {
+    const meetingUuid = obj.meeting_uuid || obj.webinar_uuid;
+    const webinarUuid = event.startsWith('webinar.') ? meetingUuid : null;
     const streamId = obj.rtms_stream_id;
     const signalingUrl = obj.server_urls;
     if (!meetingUuid || !streamId || !signalingUrl) {
@@ -1781,19 +1787,26 @@ app.post('/zoom-webhook', (req, res) => {
     const conn = new RtmsConnection({
       clientId,
       clientSecret,
-      meetingUuid,
+      meetingUuid: webinarUuid ? null : meetingUuid,
+      webinarUuid,
       streamId,
       signalingUrl,
       onTranscript: (item) => appendTranscript(item, 'rtms'),
     });
-    rtmsConnections.set(meetingUuid, conn);
-    conn.start();
-    return res.json({ ok: true });
+    try {
+      conn.start();
+      rtmsConnections.set(meetingUuid, conn);
+      return res.json({ ok: true });
+    } catch (err) {
+      conn.stop();
+      console.error('[rtms-webhook] SDK join failed:', err.message);
+      return res.status(502).json({ error: err.message });
+    }
   }
 
   // 3. Meeting stopped streaming
-  if (event === 'meeting.rtms_stopped') {
-    const meetingUuid = obj.meeting_uuid;
+  if (event === 'meeting.rtms_stopped' || event === 'webinar.rtms_stopped') {
+    const meetingUuid = obj.meeting_uuid || obj.webinar_uuid;
     const conn = rtmsConnections.get(meetingUuid);
     if (conn) {
       conn.stop();
@@ -2292,6 +2305,7 @@ app.post('/join', async (req, res) => {
     // original meeting start so peak-time offsets stay meaningful.
     const existingState = readStateIfAny(currentMeetingId);
     joinedAt = (existingState && existingState.joined_at) || Date.now();
+    admittedAt = (existingState && existingState.admitted_at) || null;
     // Restore peak from prior state so rejoin doesn't reset it
     if (existingState && existingState.participants_peak) {
       peakParticipants = existingState.participants_peak;
@@ -2332,6 +2346,7 @@ app.post('/join', async (req, res) => {
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
 
     await botBrowser.join(page, display_name);
+    admittedAt = admittedAt || Date.now();
     await botBrowser.saveEvidence(page, meeting_id, 'admitted');
 
     // Dismiss any disclosure / simulive / recording modals blocking the UI
@@ -2434,8 +2449,42 @@ async function selectRecipient(pg, to) {
     }
   }
 
-  // Not found — close dropdown, signal failure
+  // Zoom webinar chat often lists only channels in the receiver dropdown.
+  // A direct recipient is selected by clicking that person's sender name on
+  // one of their chat rows. Try that path before reporting failure.
   await pg.keyboard.press('Escape');
+  await pg.waitForTimeout(200);
+  if (!wantChannel) {
+    const selectedFromMessage = await pg.evaluate((requestedName) => {
+      const normalize = (value) => String(value || '').trim().toLowerCase();
+      const requested = normalize(requestedName);
+      const senders = Array.from(document.querySelectorAll(
+        '.chat-item__sender[data-name], [class*="chat-item__sender"][data-name]'
+      )).reverse();
+      const sender = senders.find((el) => {
+        const name = normalize(el.getAttribute('data-name') || el.getAttribute('title') || el.innerText);
+        return name === requested;
+      });
+      if (!sender) return false;
+      sender.click();
+      return true;
+    }, to);
+
+    if (selectedFromMessage) {
+      await pg.waitForTimeout(400);
+      const confirmed = await pg.evaluate((requestedName) => {
+        const recv = document.querySelector(
+          '.chat-receiver-list__receiver, [class*="chat-receiver-list__receiver"]'
+        );
+        return !!recv && (recv.innerText || '').trim().toLowerCase() === requestedName.trim().toLowerCase();
+      }, to);
+      if (confirmed) {
+        console.log('[bridge] selected direct recipient from chat row:', to);
+        return true;
+      }
+    }
+  }
+
   console.log('[bridge] recipient not in dropdown:', to);
   return false;
 }
@@ -2451,23 +2500,42 @@ app.get('/can-send', async (req, res) => {
     await dismissBlockingModals(page);
     await openChatPanel(page);
     await page.waitForTimeout(200);
-    const state = await page.evaluate(() => {
+    const requestedTo = String(req.query.to || 'everyone').trim();
+    const state = await page.evaluate((requestedName) => {
+      const normalize = (value) => String(value || '').trim().toLowerCase();
+      const target = normalize(requestedName);
       const ta = document.querySelector(
         'textarea.chat-box__chat-textarea, textarea[class*="chat-box__chat-textarea"]'
       );
       const recv = document.querySelector(
         '.chat-receiver-list__receiver, [class*="chat-receiver-list__receiver"]'
       );
+      const currentTo = recv ? (recv.innerText || '').trim() : null;
+      const menuItems = Array.from(document.querySelectorAll(
+        'a.chat-receiver-list__menu-item, [class*="chat-receiver-list__menu-item"]'
+      ));
+      const targetInMenu = menuItems.some((el) => normalize(el.innerText) === target);
+      const targetInMessages = Array.from(document.querySelectorAll(
+        '.chat-item__sender[data-name], [class*="chat-item__sender"][data-name]'
+      )).some((el) => normalize(
+        el.getAttribute('data-name') || el.getAttribute('title') || el.innerText
+      ) === target);
+      const targetAvailable = normalize(currentTo) === target || targetInMenu || targetInMessages;
       return {
         hasTextarea: !!(ta && ta.offsetParent !== null),
         hasReceiver: !!(recv && recv.offsetParent !== null),
-        currentTo: recv ? (recv.innerText || '').trim().slice(0, 60) : null,
+        currentTo: currentTo ? currentTo.slice(0, 60) : null,
+        targetAvailable,
       };
-    });
-    const ok = state.hasTextarea && state.hasReceiver;
+    }, requestedTo);
+    const ok = state.hasTextarea && state.hasReceiver && state.targetAvailable;
+    let reason = null;
+    if (!state.hasTextarea) reason = 'chat textarea not visible';
+    else if (!state.hasReceiver) reason = 'recipient picker not visible';
+    else if (!state.targetAvailable) reason = `recipient '${requestedTo}' is not available`;
     res.json({
       ok,
-      reason: ok ? null : (!state.hasTextarea ? 'chat textarea not visible' : 'recipient picker not visible'),
+      reason,
       current_to: state.currentTo,
     });
   } catch (err) {
@@ -2490,35 +2558,16 @@ app.post('/send_chat', async (req, res) => {
     await openChatPanel(page);
     await page.waitForTimeout(800);
 
-    // Select recipient. "everyone" needs no toggle — it's the default.
-    // For other targets, behavior splits by recipient type:
-    //   - Channel (`hosts and panelists`): MUST match exactly. If not in
-    //     dropdown, fail with 400 — silently sending elsewhere would route
-    //     control-channel chatter to attendees.
-    //   - Specific person: if not in dropdown, fall back to "everyone" so
-    //     the reply is at least visible (the LLM addresses by name in the
-    //     text body, so it stays clearly directed).
+    // Always select and confirm the requested recipient. The previous chat
+    // leaves Zoom's receiver sticky, so even "everyone" must be selected
+    // explicitly. Never fall back to another person or channel: that leaks a
+    // directed answer to the wrong audience while falsely reporting success.
     const toLow = (to || 'everyone').toLowerCase();
-    if (toLow !== 'everyone') {
-      const isChannel = toLow === 'hosts and panelists';
-      const ok = await selectRecipient(page, to);
-      if (!ok) {
-        if (isChannel) {
-          const err = `channel '${to}' not in dropdown — refusing to send`;
-          console.log('[bridge] send_chat refused (channel):', err);
-          return res.status(400).json({ error: err });
-        }
-        // Person fallback: route to "Hosts and Panelists" so the reply stays
-        // visible to host + panelists but never spams all attendees, and
-        // never goes to whatever recipient was previously selected.
-        const fallbackOk = await selectRecipient(page, 'hosts and panelists');
-        if (!fallbackOk) {
-          const err = `recipient '${to}' not in dropdown and 'Hosts and Panelists' fallback also unavailable`;
-          console.log('[bridge] send_chat refused (no safe fallback):', err);
-          return res.status(400).json({ error: err });
-        }
-        console.log(`[bridge] '${to}' not in dropdown → falling back to Hosts and Panelists`);
-      }
+    const ok = await selectRecipient(page, toLow === 'everyone' ? 'everyone' : to);
+    if (!ok) {
+      const err = `recipient '${to}' could not be selected and confirmed — refusing to send`;
+      console.log('[bridge] send_chat refused:', err);
+      return res.status(400).json({ error: err });
     }
 
     // Type and send: use execCommand (React-friendly) then real Playwright Enter
@@ -2547,13 +2596,35 @@ app.post('/send_chat', async (req, res) => {
 
     if (focused) {
       await page.waitForTimeout(200);
-      await page.keyboard.press('Enter'); // Real Playwright keypress — triggers React send
-      console.log('[bridge] sent chat to', to);
+      // Press Enter on the input itself. Zoom can show a misleading
+      // "You cannot chat with <person>" notice even after it has accepted
+      // that person as the receiver. That notice can steal page-level focus,
+      // so page.keyboard.press() may do nothing while still returning OK.
+      const input = page.locator(
+        'textarea.chat-box__chat-textarea, textarea[class*="chat-box__chat-textarea"], textarea[placeholder*="message" i], textarea[placeholder*="Type" i]'
+      ).first();
+      await input.press('Enter');
+      await page.waitForTimeout(350);
+
+      let remaining = await input.inputValue().catch(() => '');
+      if (remaining.trim()) {
+        // One focused retry handles the warning animation/focus transition.
+        await input.focus();
+        await input.press('Enter');
+        await page.waitForTimeout(350);
+        remaining = await input.inputValue().catch(() => '');
+      }
+      if (remaining.trim()) {
+        throw new Error(
+          `Zoom did not accept the message for '${to}'; text remained in the compose box`
+        );
+      }
+      console.log('[bridge] sent and compose cleared for confirmed recipient:', to);
     } else {
       throw new Error('Could not find chat input');
     }
 
-    res.json({ ok: true });
+    res.json({ ok: true, delivered_to: to });
   } catch (err) {
     console.error('[bridge] send_chat error:', err.message);
     res.status(500).json({ error: err.message });
@@ -2634,6 +2705,25 @@ async function openPollsPanel(page) {
   return true;
 }
 
+async function hasCohostControls(page) {
+  return page.evaluate(() => {
+    const polls = document.querySelector(
+      'button[aria-label="Polls" i], button[aria-label*="poll" i]:not([aria-label*="setting" i])'
+    );
+    const muteAll = document.querySelector('button[aria-label*="mute all" i]');
+    return Boolean(polls || muteAll);
+  });
+}
+
+async function requireCohostForPolls(page, res) {
+  if (await hasCohostControls(page)) return true;
+  res.status(403).json({
+    error: 'Zoom requires the bot to be host or co-host before it can control polls',
+    code: 'COHOST_REQUIRED',
+  });
+  return false;
+}
+
 async function getPollList(page) {
   const opened = await openPollsPanel(page);
   if (!opened) return [];
@@ -2670,36 +2760,36 @@ async function getPollList(page) {
 }
 
 async function clickPollRowButton(page, pollTitle, buttonText) {
-  // Returns true if a poll row matching pollTitle was found AND its
-  // button matching buttonText was clicked. Both are case-insensitive
-  // and accept partial text matches.
+  // Resolve a unique full title in this bot's own meeting. Never act on a
+  // substring or the first of two identically named polls.
   const opened = await openPollsPanel(page);
   if (!opened) return false;
   return await page.evaluate(({ title, btnText }) => {
-    const titleLow = title.trim().toLowerCase();
+    const normalize = value => String(value || '').normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
+    const titleLow = normalize(title);
     const btnLow = btnText.trim().toLowerCase();
     const items = document.querySelectorAll(
       '[class*="poll-card"], [class*="poll-item"], li[class*="poll"]'
     );
-    for (const it of items) {
-      const itText = (it.innerText || '').toLowerCase();
-      if (!itText.includes(titleLow.slice(0, 24))) continue;
-      const buttons = it.querySelectorAll('button');
-      for (const b of buttons) {
-        const bt = (b.innerText || b.getAttribute('aria-label') || '').toLowerCase();
-        if (bt.includes(btnLow)) {
-          b.click();
-          return true;
-        }
-      }
-    }
-    return false;
+    const matches = [...items].filter(it => {
+      const titleEl = it.querySelector('[class*="poll-title"], [class*="poll-name"], h3, h4, [class*="title"]') || it;
+      return normalize((titleEl.innerText || '').trim().split('\n')[0]) === titleLow;
+    });
+    if (matches.length !== 1) return false;
+    const buttons = [...matches[0].querySelectorAll('button')].filter(b => {
+      const bt = (b.innerText || b.getAttribute('aria-label') || '').toLowerCase();
+      return bt.includes(btnLow);
+    });
+    if (buttons.length !== 1) return false;
+    buttons[0].click();
+    return true;
   }, { title: pollTitle, btnText: buttonText });
 }
 
 app.get('/polls', async (req, res) => {
   if (!page) return res.status(400).json({ error: 'not in meeting' });
   try {
+    if (!await requireCohostForPolls(page, res)) return;
     const polls = await getPollList(page);
     res.json({ polls, count: polls.length });
   } catch (err) {
@@ -2713,10 +2803,11 @@ app.post('/polls/launch', async (req, res) => {
   const { title } = req.body || {};
   if (!title) return res.status(400).json({ error: 'title required' });
   try {
+    if (!await requireCohostForPolls(page, res)) return;
     const ok = await clickPollRowButton(page, title, 'launch');
     if (!ok) {
       await dumpDiag(page, 'poll-launch');
-      return res.status(500).json({ error: `poll not found or launch button missing: ${title}` });
+      return res.status(409).json({ error: `poll title must match exactly one poll in this webinar with a launch button: ${title}` });
     }
     console.log('[bridge] launched poll:', title);
     // A confirmation modal may appear in some Zoom versions; press Enter to confirm
@@ -2734,11 +2825,12 @@ app.post('/polls/end', async (req, res) => {
   const { title } = req.body || {};
   if (!title) return res.status(400).json({ error: 'title required' });
   try {
+    if (!await requireCohostForPolls(page, res)) return;
     const ok = await clickPollRowButton(page, title, 'end poll')
             || await clickPollRowButton(page, title, 'end');
     if (!ok) {
       await dumpDiag(page, 'poll-end');
-      return res.status(500).json({ error: `active poll not found: ${title}` });
+      return res.status(409).json({ error: `poll title must match exactly one active poll in this webinar: ${title}` });
     }
     console.log('[bridge] ended poll:', title);
     try { await page.keyboard.press('Enter'); } catch {}
@@ -2755,11 +2847,12 @@ app.post('/polls/share-results', async (req, res) => {
   const { title } = req.body || {};
   if (!title) return res.status(400).json({ error: 'title required' });
   try {
+    if (!await requireCohostForPolls(page, res)) return;
     const ok = await clickPollRowButton(page, title, 'share results')
             || await clickPollRowButton(page, title, 'share');
     if (!ok) {
       await dumpDiag(page, 'poll-share');
-      return res.status(500).json({ error: `ended poll not found: ${title}` });
+      return res.status(409).json({ error: `poll title must match exactly one ended poll in this webinar: ${title}` });
     }
     console.log('[bridge] shared poll results:', title);
     res.json({ ok: true });
@@ -2903,12 +2996,7 @@ app.post('/actions/mute-all', async (req, res) => {
 app.get('/actions/cohost-status', async (req, res) => {
   if (!page) return res.status(400).json({ error: 'not in meeting' });
   try {
-    const isCoHost = await page.evaluate(() => {
-      // Polls button only renders in the toolbar for hosts/co-hosts
-      const polls = document.querySelector('button[aria-label="Polls" i], button[aria-label*="poll" i]:not([aria-label*="setting" i])');
-      const participantsMute = document.querySelector('button[aria-label*="mute all" i]');
-      return !!(polls || participantsMute);
-    });
+    const isCoHost = await hasCohostControls(page);
     res.json({ is_cohost: isCoHost });
   } catch (err) {
     res.status(500).json({ error: err.message });

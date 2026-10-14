@@ -39,9 +39,10 @@ async def main() -> int:
         settings.answer_questions = False
 
     client = make_client()
+    zoom_api = ZoomAPI()
     scheduler = MessageScheduler(client)
     slash = SlashCommands(client, scheduler)
-    chat = ChatHandler(client, slash)
+    chat = ChatHandler(client, slash, zoom_api=zoom_api)
     slash.register_chat_handler(chat)
     greeter = Greeter(client)
 
@@ -75,7 +76,6 @@ async def main() -> int:
     # fresh tk= token each run, eliminating the manual MEETING_WEBINAR_TOKEN
     # rotation. Falls back silently to the static token if any prereq is
     # missing (no BOT_EMAIL, OAuth not configured, scope not granted, etc).
-    zoom_api = ZoomAPI()
     if (
         settings.auto_register_panelist
         and settings.bot_email
