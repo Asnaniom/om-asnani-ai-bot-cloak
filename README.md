@@ -1,65 +1,226 @@
-# Om Asnani AI Bot — CloakBrowser branch
+# Om Asnani AI Webinar Bot
 
-Independent local testing version on branch `cloak-browser`. This uses CloakBrowser, not AWS hosting. The original Git history and current local Python behavior are retained. No Git remote is configured.
+A private operations dashboard and AI co-host for running Zoom webinars with reusable knowledge, reviewed answers, timed actions, attendance reporting, and isolated browser workers.
 
-## Daily use on this Mac
+The project combines a Node.js dashboard, a browser bridge, and a Python conversation engine. An operator chooses a webinar and a profile, starts a bot, watches its status, and reviews the result from one local dashboard. Opening the dashboard never joins a meeting by itself.
 
-1. Open `Start-Cloak-Dashboard.command` in Terminal (or run `npm start` in this directory).
-2. Visit http://127.0.0.1:8011.
-3. Choose **Joining browser** at the top: **CloakBrowser** or **Chrome / Playwright**. The choice is saved for future bots and survives dashboard restarts. Running bots retain their browser; Stop and re-add to switch them. Chrome / Playwright uses installed Google Chrome with separate persistent bot profiles and the same bot pipeline; it does not restore the original launcher’s old user-agent overrides. This option does not imply the previous Zoom admission block is resolved.
-4. In Upcoming, refresh from Zoom and click **Add bot**, or paste a webinar URL in the existing add-meeting form.
-5. The manager launches a dedicated CloakBrowser bridge and the original Python orchestrator. Confirm **joined** in the meeting dashboard; spawning alone is not admission.
-6. Use the existing chat controls, force-answer, slash commands, scheduling and poll controls. Their existing prerequisites still apply.
-7. Stop the bot from its card. Keep the Terminal open while using the dashboard; Ctrl+C shuts down its workers and browsers.
+> **Current status:** the local macOS dashboard, offline test suite, browser preflight, profile workflows, reports, and availability views have been exercised. A past browser run reached Zoom and processed public chat, but admission can vary. Linux VM startup, live Zoom admission on Linux, and six simultaneous admitted webinars still require acceptance testing. This is an operations tool, not a guarantee of admission, delivery, answer quality, or response time.
 
-No webinar is automatically joined on dashboard startup. This branch restores the normal environment-driven behavior; it does not force answers, greetings, Slack settings or scheduled messages off like the admission harness did.
+## Who this is for
 
-## Configuration
+- **Webinar operators** who need to start, monitor, and stop several isolated bots.
+- **Hosts and producers** who want repeatable messages, polls, and moderation actions tied to webinar time.
+- **Content owners** who want reviewed FAQs and workshop material reused across repeat sessions.
+- **Operations teams** who need attendance history, downloadable reports, and account availability without exposing the dashboard publicly.
 
-`.env` is a private local copy of the original installation's configuration. It is ignored by Git. Edit this copy to configure this branch independently.
+## The operator journey
 
-- `OPENROUTER_API_KEY`: required for LLM answers, including force-answer. The dashboard reports when it is absent. A configured key still needs working provider access/credits. Run `npm run check:llm` after updating provider access; the result appears on the dashboard. This sends one test question to the provider, never to Zoom.
-- Existing `ZOOM_S2S_CLIENT_ID`, `ZOOM_S2S_CLIENT_SECRET`, `ZOOM_ACCOUNT_ID`, `BOT_EMAIL`: original automatic panelist registration path.
-- `HOST_DISPLAY_NAME`: original slash-command authorisation.
-- `ANSWER_QUESTIONS` / `GREET_NEW_ATTENDEES`: existing behavior settings (both default true).
-- `webinar_messages.yaml`: original scheduled-message format; copy/edit the supplied example if needed. State is separate for each webinar.
-- Knowledge ingestion: `.venv/bin/python scripts/ingest_knowledge.py`, using the existing knowledge folder and vector store logic.
+1. Start the dashboard and confirm the browser launch check passes.
+2. Refresh **Upcoming** and choose a webinar profile for the event.
+3. Click **Add to bot**. A dedicated browser bridge and Python worker are created for that meeting.
+4. Confirm that Zoom admitted the bot. A started process is not the same as admission.
+5. Monitor the session in **Live**, including join state and delivery status.
+6. Stop the worker when finished and review the occurrence in **Past**.
+7. Review generated answers before allowing them to become reusable answers for a later bot run.
 
-This branch defaults to dashboard port 8011, bridge ports 8900–8920, visible CloakBrowser windows, its own browser cache, its own per-webinar profiles and its own `bridge/data`. Do not run two managers against the same directory. Separate webinar profiles support independent workers; six live admissions remain an acceptance test.
+Each running webinar gets its own ports, browser profile, state files, and snapshot of the chosen webinar profile. Editing a saved profile does not silently change a bot that is already running.
 
-### Webinar Profiles
+## Dashboard guide
 
-Open the **Webinar Profile** tab to create a reusable profile for a workshop type. Add reviewed FAQ answers, optional reference text, and actions with times measured from the actual webinar start. TXT, Markdown, VTT, SRT, and text-based PDF uploads are supported. An exact FAQ question returns its reviewed answer without an LLM call; a short explicit definition in the knowledge may also be returned directly. Other retrieved passages provide context to the configured LLM fallback. Profiles are copied into each bot run so later edits do not change an active bot.
+The dashboard is served on `http://127.0.0.1:8011` by default.
 
-On **Upcoming**, select a profile before **Add to bot**, or explicitly select **New webinar / no profile** for a first session. New webinars answer via the configured LLM while Zoom transcript import waits for the actual first occurrence, its cloud recording, and a completed Zoom audio transcript. The importer requires the live occurrence UUID and matching recording; it will never use a later repeat. If automatic import cannot run, the import status shows the error and you can upload a transcript manually. Automatic import requires Zoom cloud recording transcript access, including the appropriate `cloud_recording:read:list_recording_files` scope. This Zoom permission and a successful live import have not yet been verified on this account.
+### Upcoming
 
-## Install on another Mac
+Shows meetings and webinars returned by the configured Zoom account. The operator can refresh the catalog, choose a saved profile, optionally provide an actual recording-playback start time, and add the bot.
 
-Use Node 22+ and Python 3.13. Run `npm run setup`, configure `.env`, then `npm start`. Setup installs the exact Node lockfile and Python dependency snapshot, and downloads the browser using CloakBrowser's installer. The installed dependencies and browser on this Mac are independent copies, not links to the old project.
+For a new workshop, choose **New webinar / no profile**. For a repeat workshop, choose the relevant saved profile. The dashboard reports starting, admitted, failed, and stopped states separately so a launch is never presented as a successful Zoom join.
 
-The wrapper is pinned to CloakBrowser 0.5.10; browser auto-updates are disabled. The verified macOS ARM browser is 145.0.7632.109.2. Other platforms may use different bundled versions and have not been tested here. Existing Docker/native-SDK files are retained from the original repository, but the supported startup path for this branch is the local Mac command above.
+### Live
 
-## What has been verified
+Shows active bot workers and their meeting state. Each card opens the detailed bot dashboard with chat controls, scheduled-message and poll controls, force-answer behavior, and stop controls. Features that change the webinar require the permissions Zoom grants to that participant; polls and moderation actions generally require co-host privileges.
 
-See [VALIDATION.md](docs/VALIDATION.md) for evidence and remaining live checks. One earlier admission using this launcher approach reached Zoom and processed incoming public chat. That is not a guarantee that future joins will be admitted.
+### Past
 
-The original Python behavior is unchanged. The retained implementation and documentation should not be interpreted as a claim that every advertised feature was retested live. The copied source has no Slack implementation; no Slack functionality was removed during this branch migration. Reconcile the Slack-enabled deployment/source separately before claiming reporting parity.
+Combines local bot history with Zoom occurrence data. Recurring sessions remain separate by occurrence UUID. Available views and downloads include attendance summaries, attendee CSVs, webinar registrant CSVs where Zoom supports them, and coverage warnings when the source data is incomplete.
 
-## Development
+### Free Slots
 
-- `npm test`: admission classification, profile exclusivity/reuse, configuration preservation and dashboard routing tests. Dashboard integration uses stub workers; it never joins Zoom.
-- `.venv/bin/python test_pause.py`
-- `.venv/bin/python test_actions.py`
-- `.venv/bin/python test_webinar_messages.py`
+Lists free ranges across eligible licensed Zoom accounts for the next seven days in Asia/Kolkata time. The defaults are:
 
-Never commit `.env`, profiles, browser binaries, vector stores or runtime meeting data. The original repository had vendored node_modules; this branch removes them from tracking and uses the root lockfile.
+- **Webinar** accounts with a confirmed positive webinar capacity.
+- **Full day**, from `00:00` to `24:00` IST.
+- A minimum free interval of **one hour**.
 
-[AI SDK decision](docs/AI-SDK-DECISION.md) · [Original product README](docs/ORIGINAL_README.md)
+The Meeting filter includes confirmed licensed meeting accounts. Basic and unknown-license accounts are excluded rather than treated as available. Rows show date, time, account email, account type, and the relevant capacity.
 
-## Free models only
+**Schedule now** opens Zoom's normal meeting or webinar scheduling page. Zoom does not provide a verified deep link that switches to the row's host or pre-fills the slot. The operator must use Zoom's **Schedule For** control when available, or sign in as the intended account. The dashboard does not create the meeting through the API.
 
-The default is `ANTHROPIC_MODEL=openrouter/free`. Paid fallback models have been removed. Paid model IDs and other OpenRouter routers are rejected before a request is made. Specific `:free` model variants may fall back only to `openrouter/free`. If free providers are unavailable, the bot does not switch to a paid model. Restart the dashboard and rejoin any running bots after changing credentials.
+### Webinar Profile
 
-Free-model requests prefer low-latency providers (`provider.sort=latency`) and cap prompt/completion prices at zero. This is a routing preference, not a response-time guarantee or a benchmark of every free model.
+Profiles package the content and automation for a workshop type:
 
-Normal chat replies retain the original 3–4 second delay; force-answer skips it. The observed 1.73-second result measures one LLM call, not the total Zoom response time.
+- Reviewed FAQ question-and-answer pairs.
+- Reference text and uploaded TXT, Markdown, VTT, SRT, or text-based PDF content.
+- Timed chat messages, polls, reaction controls, lower-hands, and mute-all actions.
+- Generated-answer review state and aliases.
+
+An exact reviewed FAQ can be returned without an LLM call. Retrieved transcript or reference passages provide context for other answers; they are not automatically promoted to authoritative answers. Generated answers remain pending until a person approves them, and approval applies to the next bot run. Source changes can make earlier generated answers stale and require review again.
+
+Timed actions can count from the verified webinar start or from an operator-supplied recording-playback start. Actions with unknown timing or missing privileges are held or fail visibly rather than being presented as complete.
+
+## How an answer is produced
+
+1. Ignore non-questions, duplicates, and rate-limited requests.
+2. Look for an exact reviewed FAQ or approved learned-answer alias.
+3. Retrieve relevant profile or knowledge passages.
+4. Ask the configured free-model route when generation is still needed.
+5. Apply the normal human-feel delay, except for an operator's force-answer action.
+6. Send through the meeting's isolated bridge and record the outcome.
+
+The default route is `openrouter/free`. Paid model IDs and paid fallback routing are rejected. Free-provider availability and latency change over time; there is no response-time guarantee. `npm run check:llm` makes one provider test request and does not send anything to Zoom.
+
+## Architecture
+
+```text
+Operator browser
+    |
+    v
+Node manager dashboard (127.0.0.1:8011)
+    |-- Zoom REST catalog, availability, and reports
+    |-- saved webinar profiles and review workflow
+    |-- one isolated worker pair per webinar
+            |-- Node browser bridge + headed CloakBrowser/Chrome
+            `-- Python orchestrator, retrieval, timing, and actions
+```
+
+- `bridge/manager/` owns the dashboard, worker lifecycle, profiles, availability, and reports.
+- `bridge/node-bridge/` owns browser interaction and optional Zoom RTMS ingestion.
+- `src/` contains the Python conversation engine, handlers, profiles, timing, and Zoom client.
+- `bridge/data/`, `profiles/`, `vector_store/`, `.local/`, and `.env` are private runtime data and are ignored by Git.
+- `scripts/` contains setup, browser preflight, service, packaging, and diagnostic tools.
+
+On Linux, Cloak remains a headed browser. The systemd path uses Xvfb to provide a display; headless mode is not the deployment assumption.
+
+## Local quick start
+
+### Requirements
+
+- macOS for the currently exercised desktop path.
+- Node.js 22 or newer.
+- Python 3.13.
+- A Zoom account and suitable Zoom app credentials for the features being used.
+- An OpenRouter key only when generated answers are required.
+
+### Install and run
+
+```sh
+git clone <private-repository-url>
+cd om-asnani-ai-bot-cloak
+npm run setup
+cp .env.example .env
+# Edit .env locally. Never commit it.
+npm start
+```
+
+Then open `http://127.0.0.1:8011`. Startup performs a blank browser preflight without visiting Zoom. If the check fails, the dashboard remains available but Add Bot is blocked for Cloak until the same dashboard process passes the check.
+
+On macOS, an optional login service can start only the dashboard in the logged-in GUI session:
+
+```sh
+node scripts/dashboard-launch-agent.cjs install
+node scripts/dashboard-launch-agent.cjs status
+```
+
+It never joins a webinar automatically. See [Dashboard login service](docs/DASHBOARD-LAUNCH-AGENT.md) for ownership checks, logs, and uninstall instructions.
+
+## Configuration map
+
+Copy `.env.example` to `.env` and fill only the integrations you use.
+
+| Area | Variables | Purpose |
+| --- | --- | --- |
+| Dashboard | `MANAGER_HOST`, `MANAGER_PORT`, `BRIDGE_PORT_RANGE_START`, `BRIDGE_PORT_RANGE_END` | Local binding and isolated worker ports |
+| Browser | `BOT_BROWSER_ENGINE`, `BOT_HEADLESS`, `CLOAKBROWSER_AUTO_UPDATE` | Cloak or installed Chrome selection; visible Cloak is the expected path |
+| Zoom REST | `ZOOM_ACCOUNT_ID`, `ZOOM_S2S_CLIENT_ID`, `ZOOM_S2S_CLIENT_SECRET` | Upcoming events, registration, availability, recordings, and reports |
+| Optional RTMS | `ZOOM_CLIENT_ID`, `ZOOM_CLIENT_SECRET`, `ZOOM_WEBHOOK_SECRET_TOKEN` | Live transcript events when separately configured and reachable |
+| Answers | `OPENROUTER_API_KEY`, `ANTHROPIC_MODEL`, `ANSWER_QUESTIONS` | Free-model generation and answer enablement |
+| Retrieval | `KNOWLEDGE_DIR`, `VECTOR_STORE_PATH`, `RAG_BACKEND`, `RAG_TOP_K` | Lexical or FAISS-backed context retrieval |
+| Host controls | `HOST_DISPLAY_NAME`, `HOST_EMAIL` | Authorization for slash commands where identity is available |
+| Behavior | `BOT_DISPLAY_NAME`, `BOT_DISCLOSURE_LINE`, `GREET_NEW_ATTENDEES` | Bot identity, disclosure, and greeting behavior |
+| Scheduling | `WEBINAR_MESSAGES_PATH`, `WEBINAR_START_TIME` | Repeatable messages and timing override |
+| Reports | `SLACK_WEBHOOK_URL`, `SLACK_ATTENDANCE_INTERVAL_MINUTES` | Optional private lifecycle and attendance notifications |
+
+Zoom scopes and account capabilities determine which REST features succeed. Keep secrets in `.env`, transfer them only through an approved private channel, and rotate any credential that appears in a log or shared file.
+
+Build standalone knowledge with:
+
+```sh
+.venv/bin/python scripts/ingest_knowledge.py
+```
+
+Restart the dashboard and rejoin running bots after changing environment configuration or profile snapshots that must apply to a new run.
+
+## Linux and cloud VM path
+
+The prepared target is an Ubuntu 24.04 x86_64 VM running the dashboard as a non-root systemd service behind Xvfb. The service binds to `127.0.0.1:8011`; operators access it through an SSH tunnel. Port 8011 should not be exposed to the public internet.
+
+Create the source-only deployment archive on the development machine:
+
+```sh
+python3 scripts/linux/package-source.py /tmp/cloak-dashboard-source.tar.gz
+tar -tzf /tmp/cloak-dashboard-source.tar.gz | sort
+```
+
+The allowlisted archive excludes credentials, knowledge, meeting data, browser profiles, caches, virtual environments, and installed packages. Private configuration and approved knowledge must be transferred separately.
+
+The VM needs Node.js 22+, Python 3.13, `xvfb`, `xauth`, and Cloak's Linux Chromium libraries. Render the placeholders in `scripts/linux/cloak-dashboard.service`, install it with systemd, and reach it through a tunnel such as:
+
+```sh
+ssh -N -L 8011:127.0.0.1:8011 USER@VM
+```
+
+Follow the full [Linux VM deployment handoff](docs/LINUX-VM-DEPLOYMENT.md). Cloud deployment is **prepared but not completed**: no VM is currently running from this repository, Linux Cloak startup and Zoom admission are unverified, and VM sizing for six concurrent webinars must be measured under an approved acceptance run.
+
+## Verification
+
+```sh
+npm test
+.venv/bin/python test_pause.py
+.venv/bin/python test_actions.py
+.venv/bin/python test_webinar_messages.py
+.venv/bin/python -m unittest -q test_webinar_profile test_command_roles test_workshop_qa
+```
+
+The Node dashboard integration tests use stub workers and do not join Zoom. Python behavior tests use mocks. See [validation evidence](docs/VALIDATION.md) for the boundary between automated checks and live observations.
+
+Before accepting a new machine or VM:
+
+- [ ] Dependencies install from the checked-in lock files.
+- [ ] `.env` and runtime data remain outside Git and deployment archives.
+- [ ] The blank browser preflight passes in the same process that serves the dashboard.
+- [ ] `/api/runtime` reports browser join readiness.
+- [ ] A designated test webinar admits one bot and exposes the expected participant identity.
+- [ ] Public chat receive/send, disclosure, and stop behavior work as expected.
+- [ ] Profile FAQ, generated-answer review, and timed-action behavior match the chosen profile.
+- [ ] Past-event coverage and CSV downloads are complete or visibly marked partial.
+- [ ] Free Slots excludes Basic and unknown-license accounts and uses the correct timezone.
+- [ ] CPU, memory, browser stability, and delivery are measured before increasing concurrency.
+
+## Operational boundaries
+
+- The dashboard does not auto-join on startup.
+- A process marked starting is not proof of Zoom admission.
+- Automatic transcript import depends on the exact live occurrence UUID, cloud recording completion, transcript availability, and appropriate Zoom scopes. That end-to-end account path remains live-unverified.
+- Optional RTMS code and configuration exist, but a production public webhook and live transcript flow are not claimed as deployed.
+- Polls and host actions depend on Zoom privileges and webinar state.
+- Schedule Now does not impersonate or switch to the listed account.
+- Six isolated worker slots are supported by the manager's routing tests; six concurrent admitted sessions remain an acceptance target.
+- Logs and reports may contain participant or message data. Review them before sharing.
+
+## Further reading
+
+- [Linux VM deployment](docs/LINUX-VM-DEPLOYMENT.md)
+- [macOS dashboard login service](docs/DASHBOARD-LAUNCH-AGENT.md)
+- [validation evidence](docs/VALIDATION.md)
+- [AI SDK decision record](docs/AI-SDK-DECISION.md)
+- [original product documentation](docs/ORIGINAL_README.md)
