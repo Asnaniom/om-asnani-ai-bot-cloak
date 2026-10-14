@@ -20,7 +20,7 @@ test('dashboard Add bot routes six isolated worker pairs and rejects duplicates 
     cp.spawn = (command,args,options) => {
       const e = options.env;
       const bridge = args[0].endsWith('node-bridge/index.js');
-      fs.appendFileSync(${JSON.stringify(capture)}, JSON.stringify({bridge,engine:e.BOT_BROWSER_ENGINE,backend:e.ZOOM_BACKEND,port:e.BRIDGE_PORT,meeting:e.MEETING_ID,url:e.BRIDGE_URL,answers:e.ANSWER_QUESTIONS,schedule:e.WEBINAR_STATE_PATH})+'\\n');
+      fs.appendFileSync(${JSON.stringify(capture)}, JSON.stringify({bridge,engine:e.BOT_BROWSER_ENGINE,backend:e.ZOOM_BACKEND,port:e.BRIDGE_PORT,meeting:e.MEETING_ID,url:e.BRIDGE_URL,answers:e.ANSWER_QUESTIONS,schedule:e.WEBINAR_STATE_PATH,profile:e.WEBINAR_PROFILE_PATH,actions:e.WEBINAR_MESSAGES_PATH})+'\\n');
       return realSpawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});
     };
   `);
@@ -28,7 +28,7 @@ test('dashboard Add bot routes six isolated worker pairs and rejects duplicates 
   listener.listen(0,'127.0.0.1'); await once(listener,'listening');
   const port = listener.address().port; await new Promise(r=>listener.close(r));
   const child = spawn(process.execPath,['--require',preload,'start-dashboard.cjs'],{
-    cwd:root, stdio:'ignore',env:{...process.env, MANAGER_PORT:String(port),MANAGER_HOST:'127.0.0.1',BRIDGE_DATA_DIR:path.join(dir,'data'),BRIDGE_PORT_RANGE_START:'19800',BRIDGE_PORT_RANGE_END:'19805',BOT_BROWSER_ENGINE:'cloak',ZOOM_BACKEND:'bridge',ANSWER_QUESTIONS:'true'}
+    cwd:root, stdio:'ignore',env:{...process.env, MANAGER_PORT:String(port),MANAGER_HOST:'127.0.0.1',BRIDGE_DATA_DIR:path.join(dir,'data'),BRIDGE_PORT_RANGE_START:'19800',BRIDGE_PORT_RANGE_END:'19805',BOT_BROWSER_ENGINE:'cloak',ZOOM_BACKEND:'bridge',ANSWER_QUESTIONS:'true',DASHBOARD_SKIP_BROWSER_PREFLIGHT_FOR_TEST:'1'}
   });
   t.after(async()=>{
     if (child.exitCode===null) {child.kill('SIGTERM');await once(child,'exit');}
@@ -43,11 +43,17 @@ test('dashboard Add bot routes six isolated worker pairs and rejects duplicates 
   assert.ok(ready,'dashboard starts');
   const html=await (await fetch(base)).text();
   assert.match(html,/id="runtimeStatus"/);
-  const request = id => fetch(base+'/api/spawn',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({url:'https://zoom.us/w/'+id})});
+  const created = await fetch(base+'/api/webinar-profiles',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name:'Test workshop',knowledge:'RAG is retrieval augmented generation.',faqs:[],actions:[]})});
+  assert.equal(created.status,200);
+  const profile=await created.json();
+  assert.equal((await fetch(base+'/api/spawn',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({url:'12345678901'})})).status,503,'Cloak refuses spawn without same-process browser preflight');
+  assert.match(html,/id="tabProfiles"/);
+  const request = id => fetch(base+'/api/spawn',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({url:'https://zoom.us/w/'+id,profile_id:profile.id})});
   const select = engine => fetch(base+'/api/browser',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({engine})});
   assert.equal((await select('unknown')).status,400);
   assert.equal((await select('stock')).status,200);
   assert.equal((await (await fetch(base+'/api/runtime')).json()).engine,'stock');
+  assert.equal((await fetch(base+'/api/spawn',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({url:'12345678901'})})).status,400);
   const {readEngine} = require('../bridge-settings.cjs');
   assert.equal(readEngine(path.join(dir,'data'),'cloak'),'stock','selection persists on disk');
   const ports=[];
@@ -64,11 +70,13 @@ test('dashboard Add bot routes six isolated worker pairs and rejects duplicates 
   const python=records.filter(r=>!r.bridge);
   assert.equal(new Set(python.map(r=>r.url)).size,6);
   assert.equal(new Set(python.map(r=>r.schedule)).size,6);
+  assert.equal(new Set(python.map(r=>r.profile)).size,6);
+  assert.ok(python.every(r=>r.actions.endsWith('actions.json')));
   assert.equal((await select('cloak')).status,200);
   assert.equal((await fetch(base+'/api/stop/83988191401',{method:'POST'})).status,200);
   await delay(2700);
-  assert.equal((await request('83988191401')).status,200,'stopped worker can be added again');
+  assert.equal((await request('83988191401')).status,503,'Cloak worker needs a successful preflight before re-add');
   const updated=(await fs.readFile(capture,'utf8')).trim().split('\n').map(JSON.parse);
-  assert.ok(updated.slice(-2).every(r=>r.engine==='cloak'),'new workers use switched engine');
-  assert.ok(updated.slice(0,12).every(r=>r.engine==='stock'),'previous workers retain their launch engine');
+  assert.equal(updated.length,12,'failed preflight launches no workers');
+  assert.ok(updated.every(r=>r.engine==='stock'),'previous workers retain their launch engine');
 });
