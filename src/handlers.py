@@ -9,10 +9,10 @@ Handlers wire client events to behavior:
 from __future__ import annotations
 
 import asyncio
+import random
 import hashlib
 import json
 import logging
-import random
 import re
 import uuid
 from collections import defaultdict, deque
@@ -25,6 +25,7 @@ from .zoom_client import ChatMessage, Participant, ZoomClient
 
 if TYPE_CHECKING:
     from .brain import ClaudeClient, RAGRetriever
+    from .zoom_api import ZoomAPI
 
 log = logging.getLogger(__name__)
 
@@ -93,9 +94,15 @@ class ChatHandler:
     # Anything containing these phrases is also a question
     QUESTION_HINTS = ("?",)
 
-    def __init__(self, client: ZoomClient, slash: "SlashCommands") -> None:
+    def __init__(
+        self,
+        client: ZoomClient,
+        slash: "SlashCommands",
+        zoom_api: Optional["ZoomAPI"] = None,
+    ) -> None:
         self.client = client
         self.slash = slash
+        self.zoom_api = zoom_api
         self.brain: Optional["ClaudeClient"] = None
         self.rag: Optional["RAGRetriever"] = None
         self._answers: Dict[str, Deque[datetime]] = defaultdict(deque)
@@ -105,6 +112,9 @@ class ChatHandler:
         # cached answer instead of paying for another LLM call. Resets on
         # orchestrator restart (so prompt edits take effect on new sessions).
         self._answer_cache: Dict[str, str] = {}
+        self._privileged_names: Set[str] = set()
+        self._privileged_names_cached_at = 0.0
+        self._privileged_names_cache_seconds = 30.0
 
     @staticmethod
     def _normalize_q(text: str) -> str:
@@ -184,10 +194,15 @@ class ChatHandler:
                     await _status("skipped_self_echo", "truncated bot name match")
                     return
 
-        # 1. Slash commands → host only
+        # 1. Slash commands → any current host, co-host, or panelist
         if text.startswith("/"):
-            if self._is_host(msg):
+            if await self._is_command_authorized(msg):
                 await self.slash.handle(msg)
+            else:
+                await _status(
+                    "command_denied",
+                    "sender is not a current host, co-host, or panelist",
+                )
             return
 
         if not forced and (self._quiet or not settings.answer_questions):
@@ -206,11 +221,8 @@ class ChatHandler:
             await _status("skipped_rate", "per-user rate limit hit")
             return
 
-        # 5. Human-feel delay — 3 to 4 seconds per question. Each chat is
-        # dispatched as its own asyncio task (see BridgeClient._dispatch),
-        # so this sleep does NOT pipeline: 5 incoming questions all sleep
-        # in parallel and all finish ~3-4s later. Skipped for forced runs
-        # since the host is waiting for a manual response.
+        # Preserve the original 3–4 second pause for normal replies.
+        # Force-answer skips this pause because the host is waiting.
         if not forced:
             await asyncio.sleep(random.uniform(3, 4))
 
@@ -254,9 +266,30 @@ class ChatHandler:
         # questions about anything said since the host started, not just the
         # last few minutes. The bridge buffers everything from RTMS already.
         try:
-            ctx = self._rag().retrieve(text)
-            transcript = await self.client.get_transcript(seconds=43200)
-            reply = await self._brain().reply(
+            from .webinar_profile import WebinarProfile
+            direct = None
+            profile_data = None
+            if settings.webinar_profile_active:
+                elapsed = None
+                if settings.webinar_playback_start_time:
+                    try:
+                        start = datetime.fromisoformat(settings.webinar_playback_start_time.replace('Z', '+00:00'))
+                        if start.tzinfo is None:
+                            raise ValueError('playback start needs a timezone')
+                        received = msg.timestamp.replace(tzinfo=timezone.utc) if msg.timestamp.tzinfo is None else msg.timestamp
+                        elapsed = int((received - start).total_seconds())
+                        if elapsed < 0:
+                            elapsed = None
+                    except ValueError:
+                        log.warning('Invalid WEBINAR_PLAYBACK_START_TIME; time-based answers require an ISO timestamp with timezone')
+                profile = WebinarProfile(settings.webinar_profile_path)
+                profile_data = profile.data
+                direct, ctx = profile.search(text, elapsed_seconds=elapsed)
+                transcript = ""
+            else:
+                ctx = self._rag().retrieve(text)
+                transcript = await self.client.get_transcript(seconds=43200)
+            reply = direct if direct else await self._brain().reply(
                 msg.sender_name, text, ctx,
                 recent_meeting_context=transcript,
                 force_answer=forced,
@@ -279,6 +312,9 @@ class ChatHandler:
         # 9. Reply directly to the person who asked
         try:
             await self.client.send_chat(reply, to=target)
+            if settings.webinar_profile_active and not direct and profile_data:
+                from .profile_learning import record_generated_answer
+                record_generated_answer(settings.webinar_learning_log, profile_data, text, reply, 'delivered')
             # Only cache after a successful send. Caching pre-send risks
             # storing a reply that never landed; only confirmed-delivered
             # answers get reused. Forced replies are NOT cached so the
@@ -290,37 +326,78 @@ class ChatHandler:
                     # via dict iteration order in py3.7+).
                     for k in list(self._answer_cache.keys())[:100]:
                         self._answer_cache.pop(k, None)
-            await _status("answered_forced" if forced else "answered", "")
+            await _status("answered_forced" if forced else "answered", "webinar profile: direct answer, no LLM" if direct else "LLM fallback")
         except Exception as e:
+            if settings.webinar_profile_active and not direct and profile_data:
+                from .profile_learning import record_generated_answer
+                record_generated_answer(settings.webinar_learning_log, profile_data, text, reply, 'send_failed')
             log.exception("send_chat failed: %s", e)
             await _status("send_failed", str(e)[:120])
 
-    def _is_host(self, msg: ChatMessage) -> bool:
+    @staticmethod
+    def _normalized_participant_name(name: str) -> str:
+        normalized = name.strip().lower()
+        normalized = re.sub(
+            r"\s*\((?:host|co[ -]?host|panelist)\)\s*$", "", normalized
+        )
+        return re.sub(r"\s+", " ", normalized).strip()
+
+    @classmethod
+    def _name_matches(cls, sender_name: str, allowed_name: str) -> bool:
+        sender_raw = sender_name.strip()
+        sender = cls._normalized_participant_name(sender_raw)
+        allowed = cls._normalized_participant_name(allowed_name)
+        if not sender or not allowed:
+            return False
+        if sender == allowed:
+            return True
+        # Zoom's compact chat notification truncates long display names.
+        if sender_raw.endswith("...") or sender_raw.endswith("…"):
+            prefix = sender.rstrip(".").rstrip("…").strip()
+            return len(prefix) >= 5 and allowed.startswith(prefix)
+        return False
+
+    def _matches_configured_host(self, msg: ChatMessage) -> bool:
         # Email match: only fires if the integration provides email
         # (the node-bridge / Playwright path does not).
         if settings.host_email and msg.sender_email:
             if msg.sender_email.lower() == settings.host_email.lower():
                 return True
-        host_name = settings.host_display_name.strip().lower()
+        host_name = settings.host_display_name.strip()
         if not host_name:
             return False
-        sender_raw = msg.sender_name.strip()
-        sender = sender_raw.lower()
-        # Exact match
-        if sender == host_name:
-            return True
-        # Zoom annotates the host's name in some views: "Outskill (Host)"
-        if sender.startswith(host_name + " ") or sender.startswith(host_name + "("):
-            return True
-        # Truncation: Zoom's tip overlay shows long names as "Outskil..."
-        # We only accept the prefix-match when a literal truncation marker
-        # is present, so a real short name like "Sam" doesn't accidentally
-        # match a longer host name.
-        if sender_raw.endswith("...") or sender_raw.endswith("…"):
-            stripped = sender.rstrip(".").rstrip("…").strip()
-            if len(stripped) >= 5 and host_name.startswith(stripped):
-                return True
-        return False
+        return self._name_matches(msg.sender_name, host_name)
+
+    async def _is_command_authorized(self, msg: ChatMessage) -> bool:
+        """Authorize commands using Zoom's current live participant roles.
+
+        The configured host identity is retained only as a fallback when live
+        role data is unavailable, which keeps existing deployments working
+        without allowing an ordinary attendee through after a successful role
+        lookup.
+        """
+        if self.zoom_api and self.zoom_api.is_configured() and settings.meeting_id:
+            now = asyncio.get_running_loop().time()
+            if now - self._privileged_names_cached_at >= self._privileged_names_cache_seconds:
+                participants = await self.zoom_api.get_live_privileged_participants(
+                    settings.meeting_id
+                )
+                if participants is not None:
+                    self._privileged_names = set(participants.keys())
+                    self._privileged_names_cached_at = now
+                else:
+                    # Do not retain stale authority when Zoom cannot confirm the
+                    # current role. Fall back to the explicitly configured host.
+                    self._privileged_names.clear()
+                    self._privileged_names_cached_at = 0.0
+                    return self._matches_configured_host(msg)
+
+            return any(
+                self._name_matches(msg.sender_name, name)
+                for name in self._privileged_names
+            )
+
+        return self._matches_configured_host(msg)
 
     def _looks_like_question(self, text: str) -> bool:
         low = text.strip().lower()
@@ -737,6 +814,7 @@ class WebinarMessageRunner:
         self._fired: Set[str] = set()
         self._anchor: Optional[datetime] = None
         self._meeting_id = settings.meeting_id or "no-meeting-id"
+        self._state_path = Path(settings.webinar_state_path)
         self._task: Optional[asyncio.Task] = None
 
     async def start(self) -> None:
@@ -746,7 +824,11 @@ class WebinarMessageRunner:
             log.info("no webinar_messages.yaml at %s; skipping runner", path)
             return
 
-        self._anchor = await self._resolve_anchor()
+        self._anchor = self._anchor or await self._resolve_anchor()
+        if self._anchor is None and settings.webinar_profile_active:
+            log.warning("Profile actions waiting for verified actual meeting start")
+            self._task = asyncio.create_task(self._wait_for_profile_anchor())
+            return
         if self._anchor is None:
             log.warning(
                 "couldn't resolve webinar anchor; falling back to bot start time. "
@@ -774,6 +856,12 @@ class WebinarMessageRunner:
             except asyncio.CancelledError:
                 pass
 
+    async def _wait_for_profile_anchor(self):
+        while self._anchor is None:
+            await asyncio.sleep(15)
+            self._anchor = await self._resolve_anchor()
+        await self.start()
+
     async def _resolve_anchor(self) -> Optional[datetime]:
         # 1. Manual override
         if settings.webinar_start_time:
@@ -799,6 +887,11 @@ class WebinarMessageRunner:
                 return dt
         except Exception:
             pass
+
+        if settings.webinar_profile_active:
+            if self.zoom_api and self.zoom_api.is_configured():
+                return await self.zoom_api.get_actual_start_time(self._meeting_id)
+            return None
 
         # 3. Zoom API meeting/webinar metadata
         if self.zoom_api and self.zoom_api.is_configured() and self._meeting_id:
@@ -832,6 +925,8 @@ class WebinarMessageRunner:
         for raw in data:
             if not isinstance(raw, dict):
                 continue
+            if raw.get("enabled") is False:
+                continue
             at_str = str(raw.get("at", "")).strip()
             action = str(raw.get("action", "")).strip().lower()
             text = str(raw.get("text", "")).strip()
@@ -850,11 +945,29 @@ class WebinarMessageRunner:
                 continue
             to = str(raw.get("to", "everyone")).strip() or "everyone"
             catch_up = bool(raw.get("catch_up", True))
+            timing_basis = str(raw.get("timing_basis", "meeting_start"))
+            if timing_basis == "recording_playback":
+                try:
+                    value = settings.webinar_playback_start_time
+                    if not value:
+                        raise ValueError("actual recording playback start was not entered")
+                    playback_anchor = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                    if playback_anchor.tzinfo is None:
+                        raise ValueError("playback start needs a timezone")
+                    entry_anchor = playback_anchor.astimezone(timezone.utc)
+                except ValueError as error:
+                    log.warning("recording playback action held: %s", error)
+                    continue
+            elif timing_basis == "meeting_start":
+                entry_anchor = self._anchor
+            else:
+                log.warning("webinar entry unknown timing basis %r, skipping", timing_basis)
+                continue
             # Stable ID covers both message and action entries
-            id_input = action or text
-            sid = _stable_id(self._meeting_id, at_str, id_input)
+            id_input = (action + ":" + poll_title) if action else text
+            sid = _stable_id(self._meeting_id, at_str, timing_basis + ":" + id_input)
 
-            fire_at = self._anchor + offset
+            fire_at = entry_anchor + offset
             # Past-due handling
             if fire_at < now_utc:
                 if catch_up and sid not in self._fired:
@@ -878,6 +991,7 @@ class WebinarMessageRunner:
                 "catch_up": catch_up,
                 "action": action,
                 "poll_title": poll_title,
+                "timing_basis": timing_basis,
             })
 
         # Persist any 'skipped' state changes
@@ -885,10 +999,12 @@ class WebinarMessageRunner:
         return out
 
     def _state_key(self) -> str:
+        if settings.webinar_profile_active and self._anchor:
+            return f"{self._meeting_id}:{self._anchor.isoformat()}"
         return self._meeting_id or "default"
 
     def _load_state(self) -> Set[str]:
-        path = Path(settings.webinar_state_path)
+        path = self._state_path
         if not path.exists():
             return set()
         try:
@@ -899,8 +1015,9 @@ class WebinarMessageRunner:
         return set(bucket.get("fired_ids", []))
 
     def _save_state(self) -> None:
-        path = Path(settings.webinar_state_path)
+        path = self._state_path
         try:
+            path.parent.mkdir(parents=True, exist_ok=True)
             data = {}
             if path.exists():
                 try:
