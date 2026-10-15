@@ -1,0 +1,36 @@
+FROM node:22-trixie-slim AS node-runtime
+
+FROM python:3.13-slim-trixie
+
+COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
+COPY --from=node-runtime /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+ && ln -s /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    ca-certificates xvfb xauth poppler-utils fonts-liberation gosu \
+    libasound2 libatk-bridge2.0-0 libatk1.0-0 libcups2 libdbus-1-3 libdrm2 \
+    libgbm1 libglib2.0-0 libgtk-3-0 libnspr4 libnss3 libpango-1.0-0 \
+    libx11-6 libx11-xcb1 libxcb1 libxcomposite1 libxdamage1 libxext6 \
+    libxfixes3 libxkbcommon0 libxrandr2 \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin cloak \
+ && mkdir -p /opt/app \
+ && chown cloak:cloak /opt/app
+WORKDIR /opt/app
+COPY --chown=cloak:cloak . .
+USER cloak
+RUN npm ci --no-audit --no-fund \
+ && python3.13 -m venv .venv \
+ && .venv/bin/python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.14.0 \
+ && .venv/bin/python -m pip install --no-cache-dir -r requirements-lock.txt \
+ && npm run browser:install
+
+ENV NODE_ENV=production \
+    BOT_HEADLESS=false \
+    CLOAKBROWSER_AUTO_UPDATE=false \
+    PYTHON=/opt/app/.venv/bin/python
+EXPOSE 10000
+USER root
+CMD ["/opt/app/scripts/render-entrypoint.sh"]

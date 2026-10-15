@@ -181,6 +181,8 @@ ssh -N -L 8011:127.0.0.1:8011 USER@VM
 
 Follow the full [Linux VM deployment handoff](docs/LINUX-VM-DEPLOYMENT.md). Cloud deployment is **prepared but not completed**: no VM is currently running from this repository, Linux Cloak startup and Zoom admission are unverified, and VM sizing for six concurrent webinars must be measured under an approved acceptance run.
 
+For a managed alternative, follow the [Render deployment guide](docs/RENDER-DEPLOYMENT.md). It uses one authenticated Docker web service and a persistent disk; the checked-in Standard plan is only a one-webinar pilot pending live capacity measurement.
+
 ## Verification
 
 ```sh
@@ -220,6 +222,7 @@ Before accepting a new machine or VM:
 ## Further reading
 
 - [Linux VM deployment](docs/LINUX-VM-DEPLOYMENT.md)
+- [Render deployment](docs/RENDER-DEPLOYMENT.md)
 - [macOS dashboard login service](docs/DASHBOARD-LAUNCH-AGENT.md)
 - [validation evidence](docs/VALIDATION.md)
 - [AI SDK decision record](docs/AI-SDK-DECISION.md)
