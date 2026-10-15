@@ -19,13 +19,16 @@ RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin cloak \
  && mkdir -p /opt/app \
  && chown cloak:cloak /opt/app
 WORKDIR /opt/app
-COPY --chown=cloak:cloak . .
+COPY --chown=cloak:cloak package.json package-lock.json requirements-lock.txt ./
+COPY --chown=cloak:cloak scripts/install-browser.mjs scripts/install-browser.mjs
 USER cloak
 RUN npm ci --no-audit --no-fund \
  && python3.13 -m venv .venv \
  && .venv/bin/python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.14.0 \
  && .venv/bin/python -m pip install --no-cache-dir -r requirements-lock.txt \
  && npm run browser:install
+
+COPY --chown=cloak:cloak . .
 
 ENV NODE_ENV=production \
     BOT_HEADLESS=false \

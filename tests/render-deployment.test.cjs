@@ -116,7 +116,10 @@ test('Render blueprint is one paid instance with a private persistent state root
   assert.match(dockerfile, /FROM python:3\.13-slim-trixie/);
   assert.match(dockerfile, /FROM node:22-trixie-slim/);
   assert.match(dockerfile, /npm ci --no-audit --no-fund/);
-  assert.match(entrypoint, /gosu cloak xvfb-run/);
+  assert.match(entrypoint, /gosu cloak Xvfb/);
+  assert.match(entrypoint, /DISPLAY="\$display" node start-dashboard\.cjs &/);
+  assert.match(entrypoint, /trap shutdown INT TERM/);
+  assert.match(entrypoint, /BRIDGE_DATA_DIR=.*state_root\/bridge/);
   assert.match(dockerfile, /xvfb/);
   assert.match(dockerignore, /^\.env\*$/m);
   assert.match(dockerignore, /^!\.env\.example$/m);
