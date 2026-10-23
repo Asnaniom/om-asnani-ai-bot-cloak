@@ -1,0 +1,49 @@
+services:
+  - type: web
+    name: cloak-webinar-bot
+    runtime: docker
+    dockerfilePath: ./Dockerfile.render
+    plan: standard
+    region: singapore
+    numInstances: 1
+    autoDeployTrigger: off
+    healthCheckPath: /healthz
+    disk:
+      name: cloak-state
+      mountPath: /var/data
+      sizeGB: 20
+    envVars:
+      - key: REQUIRE_DASHBOARD_AUTH
+        value: "true"
+      - key: PUBLIC_ORIGIN
+        sync: false
+      - key: DASHBOARD_AUTH_USER
+        sync: false
+      - key: DASHBOARD_AUTH_PASSWORD
+        sync: false
+      - key: BRIDGE_DATA_DIR
+        value: /var/data/bridge
+      - key: BROWSER_PROFILE_DIR
+        value: /var/data/browser-profiles
+      - key: KNOWLEDGE_DIR
+        value: /var/data/knowledge
+      - key: VECTOR_STORE_PATH
+        value: /var/data/vector_store
+      - key: WEBINAR_MESSAGES_PATH
+        value: /var/data/webinar_messages.yaml
+      - key: WEBINAR_STATE_PATH
+        value: /var/data/webinar_messages_state.json
+      - key: BOT_BROWSER_ENGINE
+        value: cloak
+      - key: BOT_HEADLESS
+        value: "false"
+      - key: CLOAKBROWSER_AUTO_UPDATE
+        value: "false"
+      - key: ZOOM_ACCOUNT_ID
+        sync: false
+      - key: ZOOM_S2S_CLIENT_ID
+        sync: false
+      - key: ZOOM_S2S_CLIENT_SECRET
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false

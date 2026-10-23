@@ -21,6 +21,7 @@ require('dotenv').config({ path: require('path').resolve(__dirname, '../../.env'
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const http = require('http');
 const { spawn } = require('child_process');
 const express = require('express');
 const { URL: NodeURL } = require('url');
@@ -67,6 +68,41 @@ function releaseStoppedPair(meetingId, ent) {
 }
 
 const app = express();
+const authRequired = process.env.REQUIRE_DASHBOARD_AUTH === 'true' || Boolean(process.env.RENDER);
+const authUser = process.env.DASHBOARD_AUTH_USER || '';
+const authPassword = process.env.DASHBOARD_AUTH_PASSWORD || '';
+if (authRequired && (!authUser || authPassword.length < 16)) {
+  throw new Error('DASHBOARD_AUTH_USER and DASHBOARD_AUTH_PASSWORD (16+ characters) are required');
+}
+if (process.env.RENDER) {
+  let publicOrigin;
+  try { publicOrigin = new NodeURL(process.env.PUBLIC_ORIGIN); } catch {}
+  if (!publicOrigin || publicOrigin.protocol !== 'https:' || publicOrigin.origin !== process.env.PUBLIC_ORIGIN) {
+    throw new Error('PUBLIC_ORIGIN must be the exact HTTPS Render service origin');
+  }
+}
+function sameSecret(actual, expected) {
+  const a = Buffer.from(String(actual));
+  const b = Buffer.from(String(expected));
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+app.use((req, res, next) => {
+  if (!authRequired || req.path === '/healthz' || req.path === '/zoom-webhook') return next();
+  const [scheme, encoded] = String(req.get('authorization') || '').split(' ');
+  let user = '', password = '';
+  if (scheme === 'Basic' && encoded) {
+    const decoded = Buffer.from(encoded, 'base64').toString('utf8');
+    const separator = decoded.indexOf(':');
+    if (separator >= 0) [user, password] = [decoded.slice(0, separator), decoded.slice(separator + 1)];
+  }
+  if (sameSecret(user, authUser) && sameSecret(password, authPassword)) return next();
+  res.setHeader('WWW-Authenticate', 'Basic realm="Cloak dashboard", charset="UTF-8"');
+  res.status(401).send('Authentication required');
+});
+app.get('/healthz', (_req, res) => {
+  try { fs.accessSync(DATA_DIR, fs.constants.R_OK | fs.constants.W_OK); res.json({ok:true}); }
+  catch { res.status(503).json({ok:false, error:'persistent state unavailable'}); }
+});
 app.use(express.json({ limit: '8mb', verify: (req, _res, buf) => { req.rawBody = Buffer.from(buf); } }));
 
 function isLocalhostOrigin(origin) {
@@ -79,10 +115,12 @@ function isLocalhostOrigin(origin) {
   }
 }
 
-function isSameManagerOrigin(origin) {
+function isSameManagerOrigin(origin, req) {
   if (!origin) return true; // non-browser clients: Python, curl, tests
   try {
     const u = new NodeURL(origin);
+    const configured = process.env.PUBLIC_ORIGIN ? new NodeURL(process.env.PUBLIC_ORIGIN) : null;
+    if (configured) return u.origin === configured.origin;
     return ['127.0.0.1', 'localhost', '::1'].includes(u.hostname) && Number(u.port || 80) === PORT;
   } catch {
     return false;
@@ -98,12 +136,51 @@ app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   if (req.method === 'OPTIONS') {
-    return isSameManagerOrigin(origin) ? res.sendStatus(204) : res.sendStatus(403);
+    return isSameManagerOrigin(origin, req) ? res.sendStatus(204) : res.sendStatus(403);
   }
-  if (req.method !== 'GET' && req.method !== 'HEAD' && !isSameManagerOrigin(origin)) {
+  if (req.method !== 'GET' && req.method !== 'HEAD' && !isSameManagerOrigin(origin, req)) {
     return res.status(403).json({ error: 'cross-origin state change blocked' });
   }
   next();
+});
+
+const HOP_BY_HOP_HEADERS = new Set(['connection','keep-alive','proxy-authenticate','proxy-authorization','te','trailer','transfer-encoding','upgrade']);
+function bridgeDashboardBootstrap(prefix) {
+  const value = JSON.stringify(prefix);
+  return `<script>(function(){const p=${value};const f=window.fetch.bind(window);window.fetch=function(input,init){if(typeof input==='string'&&input.startsWith('/')&&!input.startsWith(p+'/'))input=p+input;return f(input,init)};const E=window.EventSource;window.EventSource=function(url,config){if(typeof url==='string'&&url.startsWith('/')&&!url.startsWith(p+'/'))url=p+url;return new E(url,config)};window.EventSource.prototype=E.prototype})();</script>`;
+}
+app.use('/bot/:meetingId', (req, res) => {
+  const meetingId = String(req.params.meetingId || '');
+  const child = children.get(meetingId);
+  if (!child?.bridgeAlive) return res.status(404).json({error:'active bot not found'});
+  const pathname = new NodeURL(req.url || '/', 'http://bridge.local').pathname;
+  const allowed = (req.method === 'GET' && ['/dashboard','/events','/history','/info'].includes(pathname)) ||
+    (req.method === 'POST' && pathname === '/force-answer');
+  if (!allowed) return res.status(404).json({error:'bot route unavailable'});
+  const headers = {};
+  for (const [name, value] of Object.entries(req.headers)) {
+    const lower = name.toLowerCase();
+    if (!HOP_BY_HOP_HEADERS.has(lower) && !['authorization','cookie','host','origin'].includes(lower) && !lower.startsWith('x-forwarded-')) headers[name] = value;
+  }
+  const upstream = http.request({hostname:'127.0.0.1',port:child.port,path:req.url || '/',method:req.method,headers}, upstreamResponse => {
+    const responseHeaders = {...upstreamResponse.headers};
+    for (const name of Object.keys(responseHeaders)) if (HOP_BY_HOP_HEADERS.has(name.toLowerCase())) delete responseHeaders[name];
+    if ((req.url || '').split('?')[0] === '/dashboard' && /text\/html/.test(String(upstreamResponse.headers['content-type'] || ''))) {
+      const chunks = [];
+      upstreamResponse.on('data', chunk => chunks.push(chunk));
+      upstreamResponse.on('end', () => {
+        const prefix = '/bot/' + encodeURIComponent(meetingId);
+        const html = Buffer.concat(chunks).toString('utf8').replace('<head>', '<head>' + bridgeDashboardBootstrap(prefix));
+        delete responseHeaders['content-length'];
+        res.status(upstreamResponse.statusCode || 502).set(responseHeaders).send(html);
+      });
+      return;
+    }
+    res.status(upstreamResponse.statusCode || 502).set(responseHeaders);
+    upstreamResponse.pipe(res);
+  });
+  upstream.on('error', () => { if (!res.headersSent) res.status(502).json({error:'bot bridge unavailable'}); else res.end(); });
+  if (req.rawBody?.length) upstream.end(req.rawBody); else upstream.end();
 });
 
 const {registerProfiles} = require('./profiles');
@@ -536,17 +613,18 @@ app.post('/zoom-webhook', (req, res) => {
   const payload = (req.body && req.body.payload) || {};
   const obj = payload.object || {};
 
+  const webhookTimestamp = Number(req.get('x-zm-request-timestamp'));
+  const timestampFresh = Number.isInteger(webhookTimestamp) && Math.abs(Math.floor(Date.now() / 1000) - webhookTimestamp) <= 300;
+  if (!timestampFresh || !verifyWebhookSignature(req, secretToken)) {
+    console.log('[manager-webhook] bad signature, rejecting');
+    return res.status(401).json({ error: 'invalid signature' });
+  }
+
   // URL validation handshake — Zoom POSTs this once when you save the URL.
   if (event === 'endpoint.url_validation') {
     const reply = buildUrlValidationResponse(payload.plainToken, secretToken);
     console.log('[manager-webhook] url_validation challenge → replying');
     return res.status(200).json(reply);
-  }
-
-  // Signature check on all other events
-  if (!verifyWebhookSignature(req, secretToken)) {
-    console.log('[manager-webhook] bad signature, rejecting');
-    return res.status(401).json({ error: 'invalid signature' });
   }
 
   // Participant join/leave (both webinar and meeting event names)
@@ -889,6 +967,11 @@ function runtimeStatus() {
   const joinReadiness={ok:engine!=='cloak'||preflight?.ok===true,engine,reason:engine==='cloak'&&!preflight?.ok?(preflight?.error||'Blank Cloak browser preflight has not passed in this dashboard process'):null};
   return {...readiness(REPO_ROOT), engine, browser: ENGINES[engine],managerPid:process.pid,joinReadiness};
 }
+function bridgeLocation(meetingId, port) {
+  return authRequired
+    ? {bridge_path:'/bot/' + encodeURIComponent(meetingId)}
+    : {port, bridge_url:`http://127.0.0.1:${port}`};
+}
 app.get('/api/runtime', (req, res) => res.json(runtimeStatus()));
 app.post('/api/browser', (req, res) => {
   try { saveEngine(DATA_DIR, req.body?.engine); }
@@ -897,12 +980,14 @@ app.post('/api/browser', (req, res) => {
 });
 
 app.get('/api/meetings', (req, res) => {
-  const meetings = listMeetings().map(m => ({
-    ...m,
+  const meetings = listMeetings().map(m => {
+    const visible = authRequired ? Object.fromEntries(Object.entries(m).filter(([key]) => key !== 'bridge_url')) : m;
+    return ({
+    ...visible,
     // Augment with manager-side process info if we spawned it
     browser_engine: children.get(m.meeting_id)?.browser_engine || null,
     spawned_by_manager: children.has(m.meeting_id),
-  }));
+  });});
   res.json({ meetings, count: meetings.length });
 });
 
@@ -991,8 +1076,7 @@ app.post('/api/spawn', async (req, res) => {
     if (ent.bridgeAlive) {
       return res.status(409).json({
         error: 'meeting already running',
-        port: ent.port,
-        bridge_url: `http://127.0.0.1:${ent.port}`,
+        ...bridgeLocation(meeting_id, ent.port),
       });
     }
     // Stale entry — clear so we can respawn.
@@ -1010,8 +1094,7 @@ app.post('/api/spawn', async (req, res) => {
     res.json({
       ok: true,
       meeting_id,
-      port: info.port,
-      bridge_url: `http://127.0.0.1:${info.port}`,
+      ...bridgeLocation(meeting_id, info.port),
     });
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -1619,7 +1702,7 @@ function renderCard(m) {
   const isLive = m.status === 'live';
   const isEnded = m.status === 'ended';
   const t0 = m.joined_at || 0;
-  const href = isLive ? (m.bridge_url + '/dashboard') : ('/meeting/' + encodeURIComponent(m.meeting_id));
+  const href = isLive ? ('/bot/' + encodeURIComponent(m.meeting_id) + '/dashboard') : ('/meeting/' + encodeURIComponent(m.meeting_id));
   const engineLabel = {cloak:'CloakBrowser',stock:'Chrome / Playwright'}[m.browser_engine];
   const sub = (isLive ? 'LIVE · monitoring chat' : ('ended ' + elapsedSince(m.ended_at || m.last_seen_at))) + (engineLabel ? ' · ' + engineLabel : '');
   const pillCls = isLive ? 'live' : 'ended';
@@ -1675,7 +1758,7 @@ function renderCard(m) {
       \${repeatRow ? '<div class="repeat-row"><span class="pp-mute">repeated Qs:</span> ' + repeatRow + '</div>' : ''}
       \${renderReports(m, isEnded)}
       \${renderCsatBlock(m, isLive, isEnded)}
-      <div class="origin">\${escape(m.bridge_url || 'meeting #' + m.meeting_id)}</div>
+      <div class="origin">\${isLive ? 'secure bot gateway' : 'meeting #' + escape(m.meeting_id)}</div>
       <div class="arrow">→</div>
     </a>\`;
 }

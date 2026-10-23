@@ -2,11 +2,12 @@ const path = require('node:path');
 const fs = require('node:fs');
 function configure(root, env = process.env) {
   const defaults = {
-    MANAGER_HOST: '127.0.0.1', MANAGER_PORT: '8011',
+    MANAGER_HOST: env.RENDER ? '0.0.0.0' : '127.0.0.1', MANAGER_PORT: env.PORT || '8011',
     BRIDGE_PORT_RANGE_START: '8900', BRIDGE_PORT_RANGE_END: '8920',
     BRIDGE_DATA_DIR: path.join(root, 'bridge/data'),
     BOT_BROWSER_ENGINE: 'cloak', BOT_HEADLESS: 'false', ZOOM_BACKEND: 'bridge',
     CLOAKBROWSER_CACHE_DIR: path.join(root, 'browser-cache'),
+    BROWSER_PROFILE_DIR: path.join(root, 'profiles'),
     CLOAKBROWSER_AUTO_UPDATE: 'false',
     WEBINAR_STATE_PATH: path.join(root, 'bridge/data/webinar_messages_state.json'),
   };
@@ -26,8 +27,8 @@ function readiness(root, env = process.env) {
     answersEnabled: enabled('ANSWER_QUESTIONS'),
     greetingsEnabled: enabled('GREET_NEW_ATTENDEES'),
     scheduledMessagesConfigured: fs.existsSync(path.resolve(root, env.WEBINAR_MESSAGES_PATH || 'webinar_messages.yaml')),
-    ragConfigured: fs.existsSync(path.resolve(root, env.VECTOR_STORE_PATH || 'vector_store/chunks.pkl')) &&
-      ((env.RAG_BACKEND || 'lexical') === 'lexical' || fs.existsSync(path.resolve(root, env.VECTOR_STORE_PATH || 'vector_store/index.faiss'))),
+    ragConfigured: fs.existsSync(path.join(path.resolve(root, env.VECTOR_STORE_PATH || 'vector_store'), 'chunks.pkl')) &&
+      ((env.RAG_BACKEND || 'lexical') === 'lexical' || fs.existsSync(path.join(path.resolve(root, env.VECTOR_STORE_PATH || 'vector_store'), 'index.faiss'))),
     slackConfigured: Boolean(env.SLACK_WEBHOOK_URL?.trim()),
     rtmsConfigured: Boolean(env.ZOOM_CLIENT_ID?.trim() && env.ZOOM_CLIENT_SECRET?.trim() && env.ZOOM_WEBHOOK_SECRET_TOKEN?.trim()),
   };

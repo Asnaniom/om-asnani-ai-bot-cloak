@@ -16,8 +16,9 @@ async function run() {
   let timedOut=false;
   let timeout;
   const cleanProfile=()=>{
-    fs.rmSync(path.join(root,'profiles','cloak',profileId),{recursive:true,force:true});
-    fs.rmSync(path.join(root,'profiles','cloak',`${profileId}.lock`),{force:true});
+    const profiles=process.env.BROWSER_PROFILE_DIR||path.join(root,'profiles');
+    fs.rmSync(path.join(profiles,'cloak',profileId),{recursive:true,force:true});
+    fs.rmSync(path.join(profiles,'cloak',`${profileId}.lock`),{force:true});
   };
   const result = {at:new Date().toISOString(),pid:process.pid,instance_id:instanceId,engine:'cloak',blank_browser_only:true,ok:false};
   try {

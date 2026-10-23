@@ -11,7 +11,7 @@ process.env.CLOAKBROWSER_AUTO_UPDATE = 'false';
 export async function openSession({engine = 'cloak', profileId, headless = true}) {
   if (!/^[a-z0-9_-]{1,64}$/.test(profileId || '')) throw new Error('Invalid profile ID');
   if (!['cloak', 'stock'].includes(engine)) throw new Error('Unknown engine');
-  const profile = path.join(root, 'profiles', engine, profileId);
+  const profile = path.join(process.env.BROWSER_PROFILE_DIR || path.join(root, 'profiles'), engine, profileId);
   await fs.mkdir(profile, {recursive: true, mode: 0o700});
   // Keep a profile exclusive to a single worker. Never silently substitute a
   // fresh profile and lose the account identity during concurrent execution.
